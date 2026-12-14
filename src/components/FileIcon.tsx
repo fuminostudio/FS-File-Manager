@@ -13,9 +13,10 @@ import {
 import { FileNode } from '../types/fs';
 import { getBlob } from '../db/storage';
 import { detectCategory, getExtension } from '../utils/format';
+import { readNativeFileBlob } from '../utils/nativeFs';
 
-/** Hook that resolves a display URL for image nodes (either bundled previewUrl or IndexedDB blob). */
-export function useNodePreviewUrl(node: FileNode | null): string | null {
+/** Hook that resolves a display URL for image/media nodes (bundled previewUrl, IndexedDB blob, or real Android file). */
+export function useNodePreviewUrl(node: FileNode | null, maxNativeBytes = 4 * 1024 * 1024): string | null {
   const [url, setUrl] = useState<string | null>(node?.previewUrl || null);
 
   useEffect(() => {
@@ -27,10 +28,7 @@ export function useNodePreviewUrl(node: FileNode | null): string | null {
       setUrl(node.previewUrl);
       return;
     }
-    if (!node.hasBlob) {
-      setUrl(null);
-      return;
-    }
+
     const category = node.category || detectCategory(node.name, node.mimeType);
     if (!['images', 'audio', 'videos'].includes(category) && node.mimeType !== 'application/pdf') {
       setUrl(null);
@@ -39,6 +37,29 @@ export function useNodePreviewUrl(node: FileNode | null): string | null {
 
     let cancelled = false;
     let objectUrl: string | null = null;
+
+    if (node.nativePath) {
+      if (node.size > maxNativeBytes) {
+        setUrl(null);
+        return;
+      }
+      const res = readNativeFileBlob(node.nativePath, node.mimeType, maxNativeBytes);
+      if (res.ok && res.blob) {
+        objectUrl = URL.createObjectURL(res.blob);
+        setUrl(objectUrl);
+      } else {
+        setUrl(null);
+      }
+      return () => {
+        if (objectUrl) URL.revokeObjectURL(objectUrl);
+      };
+    }
+
+    if (!node.hasBlob) {
+      setUrl(null);
+      return;
+    }
+
     getBlob(node.id).then((blob) => {
       if (cancelled || !blob) return;
       objectUrl = URL.createObjectURL(blob);
@@ -49,7 +70,7 @@ export function useNodePreviewUrl(node: FileNode | null): string | null {
       cancelled = true;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [node?.id, node?.previewUrl, node?.hasBlob, node?.category, node?.name, node?.mimeType]);
+  }, [node?.id, node?.nativePath, node?.size, node?.previewUrl, node?.hasBlob, node?.category, node?.name, node?.mimeType, maxNativeBytes]);
 
   return url;
 }

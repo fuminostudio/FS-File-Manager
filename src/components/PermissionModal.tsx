@@ -1,18 +1,6 @@
 import React from 'react';
 import { FolderOpen, HardDrive, ShieldAlert, ShieldCheck, X } from 'lucide-react';
-
-export interface NativePermissionBridge {
-  isAndroid?: () => boolean;
-  hasStoragePermission?: () => boolean;
-  requestStoragePermission?: () => void;
-  openAllFilesAccessSettings?: () => void;
-}
-
-declare global {
-  interface Window {
-    FSNativeBridge?: NativePermissionBridge;
-  }
-}
+export type { NativePermissionBridge } from '../utils/nativeFs';
 
 interface PermissionModalProps {
   open: boolean;

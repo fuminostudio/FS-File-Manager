@@ -16,6 +16,7 @@ import {
   RotateCcw,
   Scissors,
   Search,
+  ShieldAlert,
   Trash2,
   Upload,
   X,
@@ -65,6 +66,26 @@ import {
   RenameModal,
 } from './components/Modals';
 import { PermissionModal } from './components/PermissionModal';
+import {
+  copyNativeItem,
+  createNativeFile,
+  createNativeFolder,
+  deleteNativeItem,
+  entryToFileNode,
+  getNativeStorageRoots,
+  isNativeAndroidEnv,
+  isNativeFsAvailable,
+  listNativeDirectory,
+  moveNativeItem,
+  nativeNodeId,
+  openNativeFileExternally,
+  readNativeFileBlob,
+  renameNativeItem,
+  scanNativeCategory,
+  writeNativeFileBlob,
+  writeNativeTextFile,
+} from './utils/nativeFs';
+import { StorageVolumeInfo } from './types/fs';
 
 const PERMISSION_STORAGE_KEY = 'fsfm_storage_permission_v1';
 type StoragePermissionStatus = 'undecided' | 'granted' | 'denied';
@@ -96,11 +117,7 @@ function loadPermissionStatus(): StoragePermissionStatus {
 }
 
 function detectNativeAndroid(): boolean {
-  if (typeof window === 'undefined') return false;
-  const bridge = window.FSNativeBridge;
-  if (bridge?.isAndroid?.()) return true;
-  const cap = (window as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor;
-  return Boolean(cap?.isNativePlatform?.());
+  return isNativeAndroidEnv();
 }
 
 interface ToastMessage {
@@ -113,15 +130,25 @@ interface PaneHistory {
   index: number;
 }
 
-function getSectionContext(section: NavSection, folderId: string, nodesById: Record<string, FileNode>): PaneContext {
+function getSectionContext(
+  section: NavSection,
+  folderId: string,
+  nodesById: Record<string, FileNode>,
+  nativeInternalRootPath?: string
+): PaneContext {
   switch (section) {
     case 'internal':
     case 'sdcard': {
       const node = nodesById[folderId];
       return { mode: 'folder', folderId, title: node?.name || 'Storage' };
     }
-    case 'downloads':
+    case 'downloads': {
+      if (nativeInternalRootPath) {
+        const dlId = nativeNodeId(`${nativeInternalRootPath}/Download`);
+        return { mode: 'folder', folderId: dlId, title: 'Downloads' };
+      }
       return { mode: 'downloads', folderId: 'f-download', title: 'Downloads' };
+    }
     case 'images':
     case 'audio':
     case 'videos':
@@ -136,7 +163,7 @@ function getSectionContext(section: NavSection, folderId: string, nodesById: Rec
     case 'trash':
       return { mode: 'trash', title: 'Recycle Bin' };
     default:
-      return { mode: 'folder', folderId: 'root-internal', title: 'Internal Storage' };
+      return { mode: 'folder', folderId, title: 'Internal Storage' };
   }
 }
 
@@ -146,12 +173,24 @@ export default function App() {
   const [activeSection, setActiveSection] = useState<NavSection>('home');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [isNativeAndroid] = useState<boolean>(() => detectNativeAndroid());
+  const [nativeVolumes, setNativeVolumes] = useState<StorageVolumeInfo[]>([]);
+  const [nativeHasPermission, setNativeHasPermission] = useState<boolean>(() =>
+    Boolean(window.FSNativeBridge?.hasStoragePermission?.())
+  );
   const [permissionStatus, setPermissionStatus] = useState<StoragePermissionStatus>(() =>
     loadPermissionStatus()
   );
   const [permissionOpen, setPermissionOpen] = useState<boolean>(
-    () => loadPermissionStatus() === 'undecided'
+    () =>
+      detectNativeAndroid()
+        ? !Boolean(window.FSNativeBridge?.hasStoragePermission?.())
+        : loadPermissionStatus() === 'undecided'
   );
+  const isNativeMode = isNativeAndroid && nativeHasPermission && isNativeFsAvailable() && nativeVolumes.length > 0;
+  const activeVolumes = isNativeMode ? nativeVolumes : VOLUMES;
+  const primaryRootId = activeVolumes[0]?.rootId || 'root-internal';
+  const secondaryRootId = activeVolumes[1]?.rootId || primaryRootId;
+  const nativeInternalRootPath = isNativeMode ? nativeVolumes[0]?.rootPath : undefined;
 
   // Dual pane history state
   const [primaryHistory, setPrimaryHistory] = useState<PaneHistory>({
@@ -208,23 +247,88 @@ export default function App() {
     toastTimer.current = window.setTimeout(() => setToast(null), 3200);
   }, []);
 
-  // Persist nodes & settings
+  // Persist nodes (web mode only) & settings
   useEffect(() => {
-    saveNodes(nodes);
-  }, [nodes]);
+    if (!isNativeMode) saveNodes(nodes);
+  }, [nodes, isNativeMode]);
 
   useEffect(() => {
     saveSettings(settings);
     document.documentElement.classList.toggle('dark', settings.theme === 'dark');
   }, [settings]);
 
+  // Helper to load a real Android folder into React node state
+  const loadNativeFolder = useCallback(
+    (dirPath: string, volumeId: StorageVolumeId, notifyOnError = false) => {
+      if (!isNativeFsAvailable()) return false;
+      const res = listNativeDirectory(dirPath);
+      const parentId = nativeNodeId(dirPath);
+      if (!res.ok) {
+        if (notifyOnError && res.error) showToast(res.error);
+        return false;
+      }
+      const mapped = res.items.map((entry) => entryToFileNode(entry, parentId, volumeId));
+      setNodes((prev) => {
+        const kept = prev.filter((n) => n.parentId !== parentId);
+        const byId = new Map<string, FileNode>();
+        for (const k of kept) byId.set(k.id, k);
+        for (const m of mapped) {
+          const existing = byId.get(m.id);
+          byId.set(m.id, existing?.starred ? { ...m, starred: true } : m);
+        }
+        return Array.from(byId.values());
+      });
+      return true;
+    },
+    [showToast]
+  );
+
+  // Initialize real Android storage roots once permission is granted
+  const bootstrapNativeStorage = useCallback(() => {
+    if (!isNativeFsAvailable()) return;
+    const roots = getNativeStorageRoots();
+    if (roots.length === 0) return;
+
+    setNativeVolumes(roots);
+    const rootNodes: FileNode[] = roots.map((r) => ({
+      id: r.rootId,
+      name: r.label,
+      kind: 'folder',
+      parentId: null,
+      volumeId: r.id,
+      size: 0,
+      mimeType: 'inode/directory',
+      createdAt: Date.now(),
+      modifiedAt: Date.now(),
+      nativePath: r.rootPath,
+    }));
+
+    const initialEntries: FileNode[] = [...rootNodes];
+    for (const r of roots) {
+      const res = listNativeDirectory(r.rootPath);
+      if (res.ok) {
+        for (const item of res.items) {
+          initialEntries.push(entryToFileNode(item, r.rootId, r.id));
+        }
+      }
+    }
+
+    setNodes(initialEntries);
+    setPrimaryHistory({ stack: [roots[0].rootId], index: 0 });
+    setSecondaryHistory({
+      stack: [roots[1]?.rootId || roots[0].rootId],
+      index: 0,
+    });
+  }, []);
+
   // Apply native Android safe-area class and sync native storage permission status
   useEffect(() => {
     document.documentElement.classList.toggle('is-native-android', isNativeAndroid);
 
     const syncNativePermission = () => {
-      const hasNativePerm = window.FSNativeBridge?.hasStoragePermission?.();
-      if (hasNativePerm === true) {
+      const hasNativePerm = Boolean(window.FSNativeBridge?.hasStoragePermission?.());
+      setNativeHasPermission(hasNativePerm);
+      if (hasNativePerm) {
         setPermissionStatus('granted');
         setPermissionOpen(false);
         try {
@@ -242,26 +346,51 @@ export default function App() {
     }
   }, [isNativeAndroid]);
 
+  // Bootstrap real phone storage as soon as native permission is detected
+  useEffect(() => {
+    if (isNativeAndroid && nativeHasPermission && isNativeFsAvailable() && nativeVolumes.length === 0) {
+      bootstrapNativeStorage();
+    }
+  }, [isNativeAndroid, nativeHasPermission, nativeVolumes.length, bootstrapNativeStorage]);
+
   const nodesById = useMemo(() => {
     const map: Record<string, FileNode> = {};
     for (const n of nodes) map[n.id] = n;
     return map;
   }, [nodes]);
 
-  const primaryFolderId = primaryHistory.stack[primaryHistory.index] || 'root-internal';
-  const secondaryFolderId = secondaryHistory.stack[secondaryHistory.index] || 'root-sdcard';
+  const primaryFolderId = primaryHistory.stack[primaryHistory.index] || primaryRootId;
+  const secondaryFolderId = secondaryHistory.stack[secondaryHistory.index] || secondaryRootId;
 
   // Active target folder for uploads / new folders / paste
   const activeTargetFolderId = useMemo(() => {
     if (settings.dualPane && activePane === 'secondary') {
-      return nodesById[secondaryFolderId] ? secondaryFolderId : 'root-sdcard';
+      return nodesById[secondaryFolderId] ? secondaryFolderId : secondaryRootId;
     }
-    if (activeSection === 'downloads') return 'f-download';
+    if (activeSection === 'downloads') {
+      return nativeInternalRootPath
+        ? nativeNodeId(`${nativeInternalRootPath}/Download`)
+        : 'f-download';
+    }
     if (activeSection === 'internal' || activeSection === 'sdcard') {
-      return nodesById[primaryFolderId] ? primaryFolderId : activeSection === 'sdcard' ? 'root-sdcard' : 'root-internal';
+      return nodesById[primaryFolderId]
+        ? primaryFolderId
+        : activeSection === 'sdcard'
+          ? secondaryRootId
+          : primaryRootId;
     }
-    return 'root-internal';
-  }, [settings.dualPane, activePane, activeSection, primaryFolderId, secondaryFolderId, nodesById]);
+    return primaryRootId;
+  }, [
+    settings.dualPane,
+    activePane,
+    activeSection,
+    primaryFolderId,
+    secondaryFolderId,
+    nodesById,
+    nativeInternalRootPath,
+    primaryRootId,
+    secondaryRootId,
+  ]);
 
   // Helper to collect a node + all its descendants
   const collectSubtreeIds = useCallback(
@@ -305,9 +434,9 @@ export default function App() {
       }
     > = {};
 
-    for (const v of VOLUMES) {
+    for (const v of activeVolumes) {
       volStats[v.id] = {
-        usedBytes: v.systemReservedBytes,
+        usedBytes: typeof v.realUsedBytes === 'number' ? v.realUsedBytes : v.systemReservedBytes,
         fileBytes: 0,
         fileCount: 0,
         folderCount: 0,
@@ -329,6 +458,9 @@ export default function App() {
 
     let favoritesCount = 0;
     const filesForRecent: FileNode[] = [];
+    const dlParentId = nativeInternalRootPath
+      ? nativeNodeId(`${nativeInternalRootPath}/Download`)
+      : 'f-download';
 
     for (const n of nodes) {
       if (n.trashed) {
@@ -346,13 +478,15 @@ export default function App() {
         const cat = n.category || detectCategory(n.name, n.mimeType);
         if (vs) {
           vs.fileBytes += n.size;
-          vs.usedBytes += n.size;
+          if (typeof activeVolumes.find((av) => av.id === n.volumeId)?.realUsedBytes !== 'number') {
+            vs.usedBytes += n.size;
+          }
           vs.fileCount += 1;
           vs.byCategory[cat] += n.size;
         }
         catStats[cat].count += 1;
         catStats[cat].bytes += n.size;
-        if (n.parentId === 'f-download') {
+        if (n.parentId === dlParentId) {
           catStats.downloads.count += 1;
           catStats.downloads.bytes += n.size;
         }
@@ -361,7 +495,7 @@ export default function App() {
     }
 
     const usedMap: Record<string, number> = {};
-    for (const v of VOLUMES) usedMap[v.id] = volStats[v.id].usedBytes;
+    for (const v of activeVolumes) usedMap[v.id] = volStats[v.id].usedBytes;
 
     filesForRecent.sort((a, b) => b.modifiedAt - a.modifiedAt);
 
@@ -382,7 +516,7 @@ export default function App() {
       },
       recentFiles: filesForRecent.slice(0, 12),
     };
-  }, [nodes]);
+  }, [nodes, activeVolumes, nativeInternalRootPath]);
 
   // Navigation helpers
   const pushPaneHistory = (pane: 'primary' | 'secondary', folderId: string) => {
@@ -400,6 +534,9 @@ export default function App() {
     (folderId: string, pane: 'primary' | 'secondary' = 'primary') => {
       const target = nodesById[folderId];
       if (!target || target.kind !== 'folder') return;
+      if (isNativeMode && target.nativePath) {
+        loadNativeFolder(target.nativePath, target.volumeId, true);
+      }
       pushPaneHistory(pane, folderId);
       if (pane === 'primary') {
         setActiveSection(target.volumeId === 'sdcard' ? 'sdcard' : 'internal');
@@ -407,7 +544,7 @@ export default function App() {
       setSelectedIds(new Set());
       setSearchQuery('');
     },
-    [nodesById]
+    [nodesById, isNativeMode, loadNativeFolder]
   );
 
   const handleSelectSection = (section: NavSection) => {
@@ -415,14 +552,71 @@ export default function App() {
     setSelectedIds(new Set());
     setSearchQuery('');
     if (section === 'internal') {
-      pushPaneHistory('primary', 'root-internal');
+      const rootVol = activeVolumes[0];
+      if (isNativeMode && rootVol) {
+        loadNativeFolder(rootVol.rootPath, rootVol.id, true);
+      }
+      pushPaneHistory('primary', primaryRootId);
       setActivePane('primary');
     } else if (section === 'sdcard') {
-      pushPaneHistory('primary', 'root-sdcard');
+      const sdVol = activeVolumes[1] || activeVolumes[0];
+      if (isNativeMode && sdVol) {
+        loadNativeFolder(sdVol.rootPath, sdVol.id, true);
+      }
+      pushPaneHistory('primary', secondaryRootId);
       setActivePane('primary');
     } else if (section === 'downloads') {
-      pushPaneHistory('primary', 'f-download');
+      if (isNativeMode && nativeInternalRootPath) {
+        const dlPath = `${nativeInternalRootPath}/Download`;
+        const dlId = nativeNodeId(dlPath);
+        setNodes((prev) =>
+          prev.some((n) => n.id === dlId)
+            ? prev
+            : [
+                ...prev,
+                {
+                  id: dlId,
+                  name: 'Download',
+                  kind: 'folder',
+                  parentId: primaryRootId,
+                  volumeId: 'internal',
+                  size: 0,
+                  mimeType: 'inode/directory',
+                  createdAt: Date.now(),
+                  modifiedAt: Date.now(),
+                  nativePath: dlPath,
+                },
+              ]
+        );
+        loadNativeFolder(dlPath, 'internal', true);
+        pushPaneHistory('primary', dlId);
+      } else {
+        pushPaneHistory('primary', 'f-download');
+      }
       setActivePane('primary');
+    } else if (
+      isNativeMode &&
+      nativeInternalRootPath &&
+      ['images', 'audio', 'videos', 'documents', 'archives', 'apks', 'recent'].includes(section)
+    ) {
+      const scanned = scanNativeCategory(section as FileCategory | 'recent', 200);
+      if (scanned.length > 0) {
+        setNodes((prev) => {
+          const byId = new Map<string, FileNode>();
+          for (const item of prev) byId.set(item.id, item);
+          for (const entry of scanned) {
+            const parentPath = entry.path.slice(0, entry.path.lastIndexOf('/'));
+            const mapped = entryToFileNode(
+              entry,
+              parentPath ? nativeNodeId(parentPath) : primaryRootId,
+              'internal'
+            );
+            const existing = byId.get(mapped.id);
+            byId.set(mapped.id, existing?.starred ? { ...mapped, starred: true } : mapped);
+          }
+          return Array.from(byId.values());
+        });
+      }
     }
   };
 
@@ -448,6 +642,20 @@ export default function App() {
   const handleCreateNode = (name: string, kind: 'folder' | 'file') => {
     const parentId = createModal.parentId;
     const parentNode = nodesById[parentId];
+    if (isNativeMode && parentNode?.nativePath) {
+      const res =
+        kind === 'folder'
+          ? createNativeFolder(parentNode.nativePath, name)
+          : createNativeFile(parentNode.nativePath, name);
+      if (!res.ok) {
+        showToast(res.error || `Could not create ${kind}`);
+        return;
+      }
+      loadNativeFolder(parentNode.nativePath, parentNode.volumeId);
+      showToast(`Created ${kind === 'folder' ? 'folder' : 'file'} "${name}"`);
+      return;
+    }
+
     const volumeId: StorageVolumeId = parentNode?.volumeId || 'internal';
     const siblings = new Set(
       nodes.filter((n) => !n.trashed && n.parentId === parentId).map((n) => n.name)
@@ -478,7 +686,20 @@ export default function App() {
       const files = Array.from(fileList);
       if (files.length === 0) return;
 
-      const parentNode = nodesById[targetFolderId] || nodesById['root-internal'];
+      const parentNode = nodesById[targetFolderId] || nodesById[primaryRootId];
+      if (isNativeMode && parentNode?.nativePath) {
+        let savedCount = 0;
+        for (const file of files) {
+          const res = await writeNativeFileBlob(parentNode.nativePath, file.name, file);
+          if (res.ok) savedCount++;
+        }
+        loadNativeFolder(parentNode.nativePath, parentNode.volumeId);
+        showToast(
+          `Saved ${savedCount} ${savedCount === 1 ? 'file' : 'files'} to ${parentNode.name}`
+        );
+        return;
+      }
+
       const volumeId: StorageVolumeId = parentNode?.volumeId || 'internal';
       const now = Date.now();
       const existingNames = new Set(
@@ -714,6 +935,28 @@ export default function App() {
         return;
       }
 
+      if (isNativeMode && target.nativePath) {
+        let movedCount = 0;
+        for (const id of ids) {
+          const src = nodesById[id];
+          if (!src?.nativePath) continue;
+          const res = moveNativeItem(src.nativePath, target.nativePath);
+          if (res.ok) movedCount++;
+          else if (res.error) showToast(res.error);
+        }
+        loadNativeFolder(target.nativePath, target.volumeId);
+        const srcParent = nodesById[ids[0]]?.parentId;
+        if (srcParent && nodesById[srcParent]?.nativePath && srcParent !== targetFolderId) {
+          loadNativeFolder(nodesById[srcParent].nativePath!, nodesById[srcParent].volumeId);
+        }
+        setSelectedIds(new Set());
+        setClipboard((prev) => (prev?.mode === 'cut' ? null : prev));
+        if (movedCount > 0) {
+          showToast(`Moved ${movedCount} ${movedCount === 1 ? 'item' : 'items'} to ${target.name}`);
+        }
+        return;
+      }
+
       const existingNames = new Set(
         nodes
           .filter((n) => !n.trashed && n.parentId === targetFolderId && !ids.includes(n.id))
@@ -744,13 +987,30 @@ export default function App() {
       setClipboard((prev) => (prev?.mode === 'cut' ? null : prev));
       showToast(`Moved ${ids.length} ${ids.length === 1 ? 'item' : 'items'} to ${target.name}`);
     },
-    [nodes, nodesById, collectSubtreeIds, showToast]
+    [nodes, nodesById, collectSubtreeIds, showToast, isNativeMode, loadNativeFolder]
   );
 
   const copyNodesToFolder = useCallback(
     async (ids: string[], targetFolderId: string) => {
       const target = nodesById[targetFolderId];
       if (!target || target.kind !== 'folder') return;
+      if (isNativeMode && target.nativePath) {
+        let copiedCount = 0;
+        for (const id of ids) {
+          const src = nodesById[id];
+          if (!src?.nativePath) continue;
+          const res = copyNativeItem(src.nativePath, target.nativePath);
+          if (res.ok) copiedCount++;
+          else if (res.error) showToast(res.error);
+        }
+        loadNativeFolder(target.nativePath, target.volumeId);
+        setSelectedIds(new Set());
+        if (copiedCount > 0) {
+          showToast(`Copied ${copiedCount} ${copiedCount === 1 ? 'item' : 'items'} to ${target.name}`);
+        }
+        return;
+      }
+
       const now = Date.now();
       const existingNames = new Set(
         nodes.filter((n) => !n.trashed && n.parentId === targetFolderId).map((n) => n.name)
@@ -802,7 +1062,7 @@ export default function App() {
       setSelectedIds(new Set());
       showToast(`Copied ${ids.length} ${ids.length === 1 ? 'item' : 'items'} to ${target.name}`);
     },
-    [nodes, nodesById, showToast]
+    [nodes, nodesById, showToast, isNativeMode, loadNativeFolder]
   );
 
   const handlePaste = () => {
@@ -818,6 +1078,18 @@ export default function App() {
   const handleRenameNode = (nodeId: string, newName: string) => {
     const target = nodesById[nodeId];
     if (!target) return;
+    if (isNativeMode && target.nativePath) {
+      const res = renameNativeItem(target.nativePath, newName);
+      if (!res.ok) {
+        showToast(res.error || 'Rename failed');
+        return;
+      }
+      const parentPath = target.parentId ? nodesById[target.parentId]?.nativePath : null;
+      if (parentPath) loadNativeFolder(parentPath, target.volumeId);
+      showToast(`Renamed to "${newName}"`);
+      return;
+    }
+
     const siblings = new Set(
       nodes
         .filter((n) => !n.trashed && n.parentId === target.parentId && n.id !== nodeId)
@@ -847,6 +1119,28 @@ export default function App() {
   const handleSaveText = async (nodeId: string, content: string) => {
     const target = nodesById[nodeId];
     if (!target) return;
+    if (isNativeMode && target.nativePath) {
+      const res = writeNativeTextFile(target.nativePath, content);
+      if (!res.ok) {
+        showToast(res.error || 'Failed to save file');
+        return;
+      }
+      setNodes((prev) =>
+        prev.map((n) =>
+          n.id === nodeId
+            ? {
+                ...n,
+                textContent: content,
+                size: res.size ?? content.length,
+                modifiedAt: Date.now(),
+              }
+            : n
+        )
+      );
+      showToast(`Saved "${target.name}"`);
+      return;
+    }
+
     const blob = new Blob([content], { type: target.mimeType || 'text/plain' });
     await putBlob(nodeId, blob);
     setNodes((prev) =>
@@ -915,19 +1209,64 @@ export default function App() {
 
   // Extract .zip
   const handleExtractZip = async (node: FileNode) => {
-    if (!node.hasBlob) {
+    let blob: Blob | null = null;
+    if (isNativeMode && node.nativePath) {
+      const res = readNativeFileBlob(node.nativePath, 'application/zip');
+      if (!res.ok || !res.blob) {
+        showToast(res.error || 'Could not read archive');
+        return;
+      }
+      blob = res.blob;
+    } else if (node.hasBlob) {
+      blob = (await getBlob(node.id)) || null;
+    } else {
       showToast('Sample archive cannot be extracted. Upload or compress a real .zip file.');
       return;
     }
-    const blob = await getBlob(node.id);
     if (!blob) return;
+
     try {
-      const parentId = node.parentId || 'root-internal';
+      const parentId = node.parentId || primaryRootId;
       const folderName = node.name.replace(/\.zip$/i, '') || 'Extracted';
       const siblings = new Set(
         nodes.filter((n) => !n.trashed && n.parentId === parentId).map((n) => n.name)
       );
       const extractFolderName = resolveUniqueName(folderName, siblings, true);
+
+      if (isNativeMode && nodesById[parentId]?.nativePath) {
+        const parentPath = nodesById[parentId].nativePath!;
+        const mkRes = createNativeFolder(parentPath, extractFolderName);
+        if (!mkRes.ok || !mkRes.path) {
+          showToast(mkRes.error || 'Could not create extract folder');
+          return;
+        }
+        const tempRootId = createNodeId('dir');
+        const { nodes: extractedNodes, blobs } = await extractZipBlob(
+          blob,
+          tempRootId,
+          node.volumeId
+        );
+        const blobMap = new Map(blobs.map((b) => [b.id, b.blob]));
+        const folderPathMap = new Map<string, string>([[tempRootId, mkRes.path]]);
+        for (const item of extractedNodes) {
+          if (item.kind === 'folder' && item.parentId) {
+            const pPath = folderPathMap.get(item.parentId) || mkRes.path;
+            const sub = createNativeFolder(pPath, item.name);
+            if (sub.ok && sub.path) folderPathMap.set(item.id, sub.path);
+          }
+        }
+        for (const item of extractedNodes) {
+          if (item.kind === 'file' && item.parentId) {
+            const fileBlob = blobMap.get(item.id);
+            const pPath = folderPathMap.get(item.parentId) || mkRes.path;
+            if (fileBlob) await writeNativeFileBlob(pPath, item.name, fileBlob);
+          }
+        }
+        loadNativeFolder(parentPath, node.volumeId);
+        showToast(`Extracted to "${extractFolderName}"`);
+        return;
+      }
+
       const extractFolderId = createNodeId('dir');
       const now = Date.now();
 
@@ -956,9 +1295,13 @@ export default function App() {
     }
   };
 
-  // Download file
+  // Download file (or open natively on Android)
   const handleDownload = async (node: FileNode) => {
     if (node.kind !== 'file') return;
+    if (node.nativePath) {
+      openNativeFileExternally(node.nativePath, node.mimeType);
+      return;
+    }
     if (node.hasBlob) {
       const blob = await getBlob(node.id);
       if (blob) {
@@ -997,10 +1340,14 @@ export default function App() {
     showToast(`Downloaded "${node.name}"`);
   };
 
-  // Move to Recycle Bin (soft delete)
+  // Move to Recycle Bin (soft delete on web; confirm real delete on Android)
   const handleTrashNodes = (ids: string[]) => {
     const safeIds = ids.filter((id) => nodesById[id]?.parentId !== null);
     if (safeIds.length === 0) return;
+    if (isNativeMode) {
+      requestPermanentDelete(safeIds);
+      return;
+    }
     const subtree = collectSubtreeIds(safeIds);
     const now = Date.now();
     setNodes((prev) =>
@@ -1046,6 +1393,31 @@ export default function App() {
 
   // Permanent delete
   const executePermanentDelete = async (ids: string[]) => {
+    if (isNativeMode) {
+      let deletedCount = 0;
+      const parentsToRefresh = new Set<string>();
+      for (const id of ids) {
+        const target = nodesById[id];
+        if (!target?.nativePath) continue;
+        const res = deleteNativeItem(target.nativePath);
+        if (res.ok) {
+          deletedCount++;
+          const parentPath = target.parentId ? nodesById[target.parentId]?.nativePath : null;
+          if (parentPath) parentsToRefresh.add(parentPath);
+        } else if (res.error) {
+          showToast(res.error);
+        }
+      }
+      for (const p of parentsToRefresh) {
+        loadNativeFolder(p, 'internal');
+      }
+      setSelectedIds(new Set());
+      if (deletedCount > 0) {
+        showToast(`Deleted ${deletedCount} ${deletedCount === 1 ? 'item' : 'items'}`);
+      }
+      return;
+    }
+
     const subtree = collectSubtreeIds(ids);
     for (const id of subtree) {
       if (nodesById[id]?.hasBlob) await deleteBlob(id);
@@ -1114,6 +1486,82 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [selectedIds, previewState, renameNode, createModal.open, pickerModal.open, activeSection, nodesById]);
 
+  // Native Android Back button integration (called from MainActivity.java OnBackPressedCallback)
+  const backHandlerRef = useRef<() => boolean>(() => false);
+  backHandlerRef.current = () => {
+    if (permissionOpen) {
+      setPermissionOpen(false);
+      return true;
+    }
+    if (previewState) {
+      setPreviewState(null);
+      return true;
+    }
+    if (propertiesNodeId) {
+      setPropertiesNodeId(null);
+      return true;
+    }
+    if (renameNode) {
+      setRenameNode(null);
+      return true;
+    }
+    if (createModal.open) {
+      setCreateModal((prev) => ({ ...prev, open: false }));
+      return true;
+    }
+    if (pickerModal.open) {
+      setPickerModal((prev) => ({ ...prev, open: false }));
+      return true;
+    }
+    if (confirmModal.open) {
+      setConfirmModal((prev) => ({ ...prev, open: false }));
+      return true;
+    }
+    if (mobileMenuOpen) {
+      setMobileMenuOpen(false);
+      return true;
+    }
+    if (selectedIds.size > 0) {
+      setSelectedIds(new Set());
+      return true;
+    }
+    if (searchQuery.trim()) {
+      setSearchQuery('');
+      return true;
+    }
+    if (activeSection === 'internal' || activeSection === 'sdcard' || activeSection === 'downloads') {
+      const history = activePane === 'secondary' && settings.dualPane ? secondaryHistory : primaryHistory;
+      if (history.index > 0) {
+        if (activePane === 'secondary' && settings.dualPane) {
+          setSecondaryHistory((p) => ({ ...p, index: Math.max(0, p.index - 1) }));
+        } else {
+          setPrimaryHistory((p) => ({ ...p, index: Math.max(0, p.index - 1) }));
+        }
+        return true;
+      }
+      const curId = history.stack[history.index];
+      const curNode = curId ? nodesById[curId] : null;
+      if (curNode?.parentId && nodesById[curNode.parentId]) {
+        navigateToFolder(curNode.parentId, activePane === 'secondary' && settings.dualPane ? 'secondary' : 'primary');
+        return true;
+      }
+      setActiveSection('home');
+      return true;
+    }
+    if (activeSection !== 'home') {
+      setActiveSection('home');
+      return true;
+    }
+    return false;
+  };
+
+  useEffect(() => {
+    window.__fsHandleBack = () => backHandlerRef.current();
+    return () => {
+      delete window.__fsHandleBack;
+    };
+  }, []);
+
   const cutIdSet = useMemo(
     () => new Set(clipboard?.mode === 'cut' ? clipboard.nodeIds : []),
     [clipboard]
@@ -1152,7 +1600,7 @@ export default function App() {
       <Sidebar
         activeSection={activeSection}
         onSelectSection={handleSelectSection}
-        volumes={VOLUMES}
+        volumes={activeVolumes}
         volumeUsedBytes={volumeUsedBytes}
         counts={sidebarCounts}
         theme={settings.theme}
@@ -1317,12 +1765,30 @@ export default function App() {
 
         {/* Main Viewport */}
         <main className="flex-1 min-h-0 overflow-hidden relative flex flex-col">
+          {isNativeAndroid && !nativeHasPermission && (
+            <div className="px-3 sm:px-4 py-2.5 bg-amber-50 dark:bg-amber-500/10 border-b border-amber-200 dark:border-amber-500/25 flex items-center justify-between gap-3 text-[12.5px] text-amber-900 dark:text-amber-200 shrink-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <ShieldAlert className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                <span className="truncate">
+                  Grant All Files Access to read your phone&apos;s real storage.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPermissionOpen(true)}
+                className="px-3 py-1 rounded-lg bg-[#1D6FD8] text-white text-[12px] font-semibold shrink-0 hover:bg-blue-700"
+              >
+                Grant Access
+              </button>
+            </div>
+          )}
+
           {activeSection === 'home' ? (
             <div className="flex-1 overflow-y-auto explorer-scroll">
               <HomeDashboard
                 nodes={nodes}
                 nodesById={nodesById}
-                volumes={VOLUMES}
+                volumes={activeVolumes}
                 volumeStats={volumeStats}
                 categoryStats={categoryStats}
                 recentFiles={recentFiles}
@@ -1367,7 +1833,7 @@ export default function App() {
                 paneId="primary"
                 isActivePane={activePane === 'primary'}
                 onFocusPane={() => setActivePane('primary')}
-                context={getSectionContext(activeSection, primaryFolderId, nodesById)}
+                context={getSectionContext(activeSection, primaryFolderId, nodesById, nativeInternalRootPath)}
                 allNodes={nodes}
                 nodesById={nodesById}
                 viewMode={settings.viewMode}

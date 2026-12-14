@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Code2,
   Download,
+  ExternalLink,
   Eye,
   FileArchive,
   Folder,
@@ -35,6 +36,11 @@ import {
 } from '../utils/format';
 import { inspectZipBlob, ZipEntryInfo } from '../utils/zipUtils';
 import { generateSampleManualPdfBlob } from '../utils/sampleContent';
+import {
+  openNativeFileExternally,
+  readNativeFileBlob,
+  readNativeTextFile,
+} from '../utils/nativeFs';
 import { useNodePreviewUrl } from './FileIcon';
 import { CodeEditor } from './readers/CodeEditor';
 import { PdfReader } from './readers/PdfReader';
@@ -73,9 +79,10 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
   const [activeBlob, setActiveBlob] = useState<Blob | null>(null);
   const [zipEntries, setZipEntries] = useState<ZipEntryInfo[] | null>(null);
   const [zipLoading, setZipLoading] = useState(false);
+  const [nativeError, setNativeError] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<ViewerMode>('editor');
 
-  const previewUrl = useNodePreviewUrl(node);
+  const previewUrl = useNodePreviewUrl(node, 18 * 1024 * 1024);
 
   const category = node ? node.category || detectCategory(node.name, node.mimeType) : 'other';
   const ext = node ? getEffectiveExtension(node.name) : '';
@@ -103,6 +110,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
     setTextDirty(false);
     setActiveBlob(null);
     setZipEntries(null);
+    setNativeError(null);
 
     if (!node) return;
 
@@ -117,8 +125,17 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
       setViewMode('editor');
     }
 
-    // Load binary blob if available (or synthesize valid sample PDF)
-    if (node.hasBlob) {
+    // Load binary blob if available (native Android file, IndexedDB blob, or sample PDF)
+    if (node.nativePath) {
+      if (isPdfFile(node) || isDocxFile(node) || isSpreadsheetFile(node) || category === 'apks' || (!isTextEditable(node) && !['images', 'audio', 'videos'].includes(category))) {
+        const res = readNativeFileBlob(node.nativePath, node.mimeType);
+        if (res.ok && res.blob) {
+          setActiveBlob(res.blob);
+        } else if (res.error) {
+          setNativeError(res.error);
+        }
+      }
+    } else if (node.hasBlob) {
       getBlob(node.id).then((b) => {
         if (b) setActiveBlob(b);
       });
@@ -128,7 +145,17 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
 
     // Load editable text / code content
     if (isTextEditable(node) && !isPdfFile(node) && !isDocxFile(node)) {
-      if (typeof node.textContent === 'string') {
+      if (node.nativePath) {
+        setTextLoading(true);
+        const res = readNativeTextFile(node.nativePath);
+        if (res.ok) {
+          setTextDraft(res.content);
+        } else {
+          setTextDraft('');
+          setNativeError(res.error || 'Could not read text file');
+        }
+        setTextLoading(false);
+      } else if (typeof node.textContent === 'string') {
         setTextDraft(node.textContent);
         setTextLoading(false);
       } else if (node.hasBlob) {
@@ -143,13 +170,28 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
     }
 
     // Inspect zip entries
-    if (getExtension(node.name) === 'zip' && node.hasBlob) {
-      setZipLoading(true);
-      getBlob(node.id)
-        .then((b) => (b ? inspectZipBlob(b) : []))
-        .then((entries) => setZipEntries(entries))
-        .catch(() => setZipEntries([]))
-        .finally(() => setZipLoading(false));
+    if (getExtension(node.name) === 'zip') {
+      if (node.nativePath) {
+        setZipLoading(true);
+        const res = readNativeFileBlob(node.nativePath, 'application/zip');
+        if (res.ok && res.blob) {
+          inspectZipBlob(res.blob)
+            .then((entries) => setZipEntries(entries))
+            .catch(() => setZipEntries([]))
+            .finally(() => setZipLoading(false));
+        } else {
+          setZipEntries([]);
+          if (res.error) setNativeError(res.error);
+          setZipLoading(false);
+        }
+      } else if (node.hasBlob) {
+        setZipLoading(true);
+        getBlob(node.id)
+          .then((b) => (b ? inspectZipBlob(b) : []))
+          .then((entries) => setZipEntries(entries))
+          .catch(() => setZipEntries([]))
+          .finally(() => setZipLoading(false));
+      }
     }
   }, [node?.id]);
 
@@ -327,6 +369,16 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
               </button>
             )}
 
+            {node.nativePath && (
+              <button
+                onClick={() => openNativeFileExternally(node.nativePath!, node.mimeType)}
+                title="Open with Android app"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Open With</span>
+              </button>
+            )}
             <button
               onClick={() => onDownload(node)}
               title="Download file"
@@ -353,6 +405,20 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
 
         {/* Viewer Body */}
         <div className="flex-1 min-h-0 overflow-auto explorer-scroll relative bg-slate-50 dark:bg-[#0E1117]">
+          {nativeError && (
+            <div className="m-4 p-4 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/25 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-sm text-amber-800 dark:text-amber-200">
+              <span>{nativeError}</span>
+              {node.nativePath && (
+                <button
+                  onClick={() => openNativeFileExternally(node.nativePath!, node.mimeType)}
+                  className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1D6FD8] text-white text-xs font-semibold shrink-0"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>Open With</span>
+                </button>
+              )}
+            </div>
+          )}
           {/* 1. PDF Reader (pdfjs-dist canvas) */}
           {isPdf && (
             activeBlob ? (
@@ -553,7 +619,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
                     </div>
                   </div>
                 </div>
-                {node.hasBlob && (
+                {(node.hasBlob || node.nativePath) && (
                   <button
                     onClick={() => {
                       onExtractZip(node);
@@ -567,7 +633,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
                 )}
               </div>
 
-              {node.hasBlob ? (
+              {(node.hasBlob || node.nativePath) ? (
                 <div className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
                   {zipLoading ? (
                     <div className="p-6 text-sm text-slate-500 dark:text-slate-400">

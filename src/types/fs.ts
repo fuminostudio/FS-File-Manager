@@ -48,6 +48,8 @@ export interface FileNode {
   dimensions?: string;
   /** Flag marking virtual sample files that can synthesize downloadable content */
   isSample?: boolean;
+  /** Absolute Android filesystem path when running inside native APK */
+  nativePath?: string;
 }
 
 export type NavSection =
@@ -93,4 +95,8 @@ export interface StorageVolumeInfo {
   capacityBytes: number;
   /** Reserved OS/system overhead bytes so Internal Storage reflects realistic device use */
   systemReservedBytes: number;
+  /** Real used bytes from Android StatFs when available */
+  realUsedBytes?: number;
+  /** Real free bytes from Android StatFs when available */
+  realFreeBytes?: number;
 }

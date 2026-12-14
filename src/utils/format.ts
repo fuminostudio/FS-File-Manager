@@ -297,8 +297,10 @@ export function resolveUniqueName(
 }
 
 export function buildNodePath(nodeId: string, nodesById: Record<string, FileNode>): string {
+  const start = nodesById[nodeId];
+  if (start?.nativePath) return start.nativePath;
   const parts: string[] = [];
-  let current: FileNode | undefined = nodesById[nodeId];
+  let current: FileNode | undefined = start;
   let guard = 0;
   while (current && guard < 100) {
     if (current.parentId === null) {
