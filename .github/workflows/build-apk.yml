@@ -33,13 +33,13 @@ jobs:
           package-manager-cache: false
 
       - name: Setup Java 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '21'
 
       - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
 
       - name: Install dependencies
         run: npm install --legacy-peer-deps
@@ -102,14 +102,14 @@ jobs:
           cp android/app/build/outputs/apk/release/app-release.apk "FS-File-Manager-${{ steps.version.outputs.tag }}-release.apk"
 
       - name: Upload APK as Workflow Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: FS-File-Manager-${{ steps.version.outputs.tag }}
           path: FS-File-Manager-${{ steps.version.outputs.tag }}*.apk
           retention-days: 90
 
       - name: Create GitHub Release with APK
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           name: FS File Manager ${{ steps.version.outputs.tag }}
