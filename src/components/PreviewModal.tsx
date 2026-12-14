@@ -1,0 +1,706 @@
+import React, { useEffect, useState } from 'react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import {
+  ChevronLeft,
+  ChevronRight,
+  Code2,
+  Download,
+  Eye,
+  FileArchive,
+  Folder,
+  FolderOpen,
+  Info,
+  Package,
+  RotateCw,
+  Save,
+  ShieldCheck,
+  Table2,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
+import { FileNode } from '../types/fs';
+import { getBlob } from '../db/storage';
+import {
+  detectCategory,
+  formatBytes,
+  formatDateExact,
+  getEffectiveExtension,
+  getExtension,
+  isDocxFile,
+  isPdfFile,
+  isSpreadsheetFile,
+  isTextEditable,
+} from '../utils/format';
+import { inspectZipBlob, ZipEntryInfo } from '../utils/zipUtils';
+import { generateSampleManualPdfBlob } from '../utils/sampleContent';
+import { useNodePreviewUrl } from './FileIcon';
+import { CodeEditor } from './readers/CodeEditor';
+import { PdfReader } from './readers/PdfReader';
+import { SpreadsheetReader } from './readers/SpreadsheetReader';
+import { DocxReader } from './readers/DocxReader';
+import { HexViewer } from './readers/HexViewer';
+
+interface PreviewModalProps {
+  node: FileNode | null;
+  galleryNodes: FileNode[];
+  onClose: () => void;
+  onSelectNode: (node: FileNode) => void;
+  onSaveText: (nodeId: string, content: string) => void;
+  onDownload: (node: FileNode) => void;
+  onExtractZip: (node: FileNode) => void;
+  onOpenProperties: (node: FileNode) => void;
+}
+
+type ViewerMode = 'editor' | 'preview' | 'table' | 'hex' | 'details';
+
+export const PreviewModal: React.FC<PreviewModalProps> = ({
+  node,
+  galleryNodes,
+  onClose,
+  onSelectNode,
+  onSaveText,
+  onDownload,
+  onExtractZip,
+  onOpenProperties,
+}) => {
+  const [zoom, setZoom] = useState(1);
+  const [rotation, setRotation] = useState(0);
+  const [textDraft, setTextDraft] = useState('');
+  const [textDirty, setTextDirty] = useState(false);
+  const [textLoading, setTextLoading] = useState(false);
+  const [activeBlob, setActiveBlob] = useState<Blob | null>(null);
+  const [zipEntries, setZipEntries] = useState<ZipEntryInfo[] | null>(null);
+  const [zipLoading, setZipLoading] = useState(false);
+  const [viewMode, setViewMode] = useState<ViewerMode>('editor');
+
+  const previewUrl = useNodePreviewUrl(node);
+
+  const category = node ? node.category || detectCategory(node.name, node.mimeType) : 'other';
+  const ext = node ? getEffectiveExtension(node.name) : '';
+  const rawExt = node ? getExtension(node.name) : '';
+  const isPdf = node ? isPdfFile(node) : false;
+  const isDocx = node ? isDocxFile(node) : false;
+  const isSheet = node ? isSpreadsheetFile(node) : false;
+  const isCsv = ext === 'csv' || ext === 'tsv';
+  const isMd = ext === 'md' || ext === 'mdx' || ext === 'markdown';
+  const isHtml = ext === 'html' || ext === 'htm' || ext === 'xhtml';
+  const isSvg = ext === 'svg';
+  const isZip = rawExt === 'zip';
+  const isApk = category === 'apks';
+  const editable = node ? isTextEditable(node) && !isPdf && !isDocx : false;
+  const isRasterImage = category === 'images' && !isSvg;
+
+  const currentIdx = node ? galleryNodes.findIndex((g) => g.id === node.id) : -1;
+  const hasPrev = currentIdx > 0;
+  const hasNext = currentIdx >= 0 && currentIdx < galleryNodes.length - 1;
+
+  // Initialize reader state when switching files
+  useEffect(() => {
+    setZoom(1);
+    setRotation(0);
+    setTextDirty(false);
+    setActiveBlob(null);
+    setZipEntries(null);
+
+    if (!node) return;
+
+    const nodeExt = getEffectiveExtension(node.name);
+    if (isSpreadsheetFile(node)) {
+      setViewMode('table');
+    } else if (nodeExt === 'svg') {
+      setViewMode('preview');
+    } else if (category === 'apks') {
+      setViewMode('details');
+    } else {
+      setViewMode('editor');
+    }
+
+    // Load binary blob if available (or synthesize valid sample PDF)
+    if (node.hasBlob) {
+      getBlob(node.id).then((b) => {
+        if (b) setActiveBlob(b);
+      });
+    } else if (isPdfFile(node) && node.isSample) {
+      setActiveBlob(generateSampleManualPdfBlob());
+    }
+
+    // Load editable text / code content
+    if (isTextEditable(node) && !isPdfFile(node) && !isDocxFile(node)) {
+      if (typeof node.textContent === 'string') {
+        setTextDraft(node.textContent);
+        setTextLoading(false);
+      } else if (node.hasBlob) {
+        setTextLoading(true);
+        getBlob(node.id)
+          .then((b) => (b ? b.text() : ''))
+          .then((txt) => setTextDraft(txt))
+          .finally(() => setTextLoading(false));
+      } else {
+        setTextDraft('');
+      }
+    }
+
+    // Inspect zip entries
+    if (getExtension(node.name) === 'zip' && node.hasBlob) {
+      setZipLoading(true);
+      getBlob(node.id)
+        .then((b) => (b ? inspectZipBlob(b) : []))
+        .then((entries) => setZipEntries(entries))
+        .catch(() => setZipEntries([]))
+        .finally(() => setZipLoading(false));
+    }
+  }, [node?.id]);
+
+  // Keyboard shortcuts
+  useEffect(() => {
+    if (!node) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+      if (e.key === 'ArrowLeft' && hasPrev && !editable) {
+        onSelectNode(galleryNodes[currentIdx - 1]);
+      }
+      if (e.key === 'ArrowRight' && hasNext && !editable) {
+        onSelectNode(galleryNodes[currentIdx + 1]);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [node, hasPrev, hasNext, currentIdx, galleryNodes, onClose, onSelectNode, editable]);
+
+  if (!node) return null;
+
+  const canShowHexFallback = !isPdf && !isDocx && !isSheet && !editable && !isRasterImage && !isZip && !isApk && category !== 'audio' && category !== 'videos';
+
+  const handleSaveCurrent = () => {
+    if (!textDirty) return;
+    onSaveText(node.id, textDraft);
+    setTextDirty(false);
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 backdrop-blur-[2px] p-2 sm:p-5"
+      onClick={onClose}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Preview ${node.name}`}
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-6xl h-[92vh] max-h-[92vh] flex flex-col bg-white dark:bg-[#161B22] border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden"
+      >
+        {/* Top Modal Bar */}
+        <div className="h-14 px-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0">
+          <div className="min-w-0">
+            <h2 className="font-display text-[15px] font-semibold text-slate-900 dark:text-white truncate">
+              {node.name}
+            </h2>
+            <p className="text-[12px] font-mono tabular-nums text-slate-500 dark:text-slate-400 truncate">
+              {formatBytes(node.size)}
+              {node.dimensions ? ` · ${node.dimensions}` : ''}
+              {node.durationLabel ? ` · ${node.durationLabel}` : ''}
+              {` · ${formatDateExact(node.modifiedAt)}`}
+            </p>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            {/* Contextual mode switchers */}
+            {isCsv && (
+              <div className="flex items-center gap-0.5 p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 mr-1">
+                <button
+                  onClick={() => setViewMode('table')}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium ${
+                    viewMode === 'table'
+                      ? 'bg-white dark:bg-[#161B22] text-slate-900 dark:text-white shadow-xs'
+                      : 'text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  <Table2 className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Table</span>
+                </button>
+                <button
+                  onClick={() => setViewMode('editor')}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium ${
+                    viewMode === 'editor'
+                      ? 'bg-white dark:bg-[#161B22] text-slate-900 dark:text-white shadow-xs'
+                      : 'text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  <Code2 className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Code</span>
+                </button>
+              </div>
+            )}
+
+            {(isMd || isHtml || isSvg) && (
+              <div className="flex items-center gap-0.5 p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 mr-1">
+                <button
+                  onClick={() => setViewMode('editor')}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium ${
+                    viewMode === 'editor'
+                      ? 'bg-white dark:bg-[#161B22] text-slate-900 dark:text-white shadow-xs'
+                      : 'text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  <Code2 className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Code</span>
+                </button>
+                <button
+                  onClick={() => setViewMode('preview')}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium ${
+                    viewMode === 'preview'
+                      ? 'bg-white dark:bg-[#161B22] text-slate-900 dark:text-white shadow-xs'
+                      : 'text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Preview</span>
+                </button>
+              </div>
+            )}
+
+            {isApk && activeBlob && (
+              <div className="flex items-center gap-0.5 p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 mr-1">
+                <button
+                  onClick={() => setViewMode('details')}
+                  className={`px-2.5 py-1 rounded-md text-xs font-medium ${
+                    viewMode === 'details'
+                      ? 'bg-white dark:bg-[#161B22] text-slate-900 dark:text-white shadow-xs'
+                      : 'text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  Info
+                </button>
+                <button
+                  onClick={() => setViewMode('hex')}
+                  className={`px-2.5 py-1 rounded-md text-xs font-medium ${
+                    viewMode === 'hex'
+                      ? 'bg-white dark:bg-[#161B22] text-slate-900 dark:text-white shadow-xs'
+                      : 'text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  Hex
+                </button>
+              </div>
+            )}
+
+            {isRasterImage && (
+              <>
+                <button
+                  onClick={() => setZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))))}
+                  title="Zoom out"
+                  className="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <ZoomOut className="w-4 h-4" />
+                </button>
+                <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400 w-11 text-center">
+                  {Math.round(zoom * 100)}%
+                </span>
+                <button
+                  onClick={() => setZoom((z) => Math.min(3, Number((z + 0.25).toFixed(2))))}
+                  title="Zoom in"
+                  className="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <ZoomIn className="w-4 h-4" />
+                </button>
+                <button
+                  onClick={() => setRotation((r) => (r + 90) % 360)}
+                  title="Rotate 90°"
+                  className="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <RotateCw className="w-4 h-4" />
+                </button>
+                <div className="h-5 w-px bg-slate-200 dark:bg-slate-700 mx-0.5" />
+              </>
+            )}
+
+            {editable && (
+              <button
+                onClick={handleSaveCurrent}
+                disabled={!textDirty}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#1D6FD8] text-white hover:bg-blue-700 disabled:opacity-40 disabled:pointer-events-none"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>Save</span>
+              </button>
+            )}
+
+            <button
+              onClick={() => onDownload(node)}
+              title="Download file"
+              className="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              <Download className="w-4 h-4" />
+            </button>
+            <button
+              onClick={() => onOpenProperties(node)}
+              title="File properties"
+              className="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              <Info className="w-4 h-4" />
+            </button>
+            <button
+              onClick={onClose}
+              title="Close preview"
+              className="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Viewer Body */}
+        <div className="flex-1 min-h-0 overflow-auto explorer-scroll relative bg-slate-50 dark:bg-[#0E1117]">
+          {/* 1. PDF Reader (pdfjs-dist canvas) */}
+          {isPdf && (
+            activeBlob ? (
+              <PdfReader blob={activeBlob} filename={node.name} />
+            ) : (
+              <div className="min-h-[420px] flex items-center justify-center text-sm text-slate-500 dark:text-slate-400">
+                Preparing PDF viewer…
+              </div>
+            )
+          )}
+
+          {/* 2. Word Document Reader (.docx) */}
+          {isDocx && (
+            activeBlob ? (
+              <DocxReader blob={activeBlob} filename={node.name} />
+            ) : (
+              <div className="min-h-[420px] flex items-center justify-center p-8 text-center text-sm text-slate-500 dark:text-slate-400">
+                Upload a real `.docx` file to read its formatted content inline.
+              </div>
+            )
+          )}
+
+          {/* 3. Spreadsheet Reader (.xlsx, .xls, .ods, and .csv/.tsv in Table mode) */}
+          {isSheet && (!isCsv || viewMode === 'table') && (
+            <SpreadsheetReader
+              blob={activeBlob}
+              textContent={isCsv ? textDraft : undefined}
+              filename={node.name}
+            />
+          )}
+
+          {/* 4. Raster Image Viewer */}
+          {isRasterImage && (
+            <div className="w-full h-full min-h-[420px] flex items-center justify-center p-6 relative overflow-auto">
+              {previewUrl ? (
+                <img
+                  src={previewUrl}
+                  alt={node.name}
+                  referrerPolicy="no-referrer"
+                  style={{
+                    transform: `scale(${zoom}) rotate(${rotation}deg)`,
+                    transition: 'transform 160ms cubic-bezier(0.16, 1, 0.3, 1)',
+                  }}
+                  className="max-w-full max-h-[72vh] object-contain rounded-lg shadow-sm"
+                />
+              ) : (
+                <div className="text-sm text-slate-500 dark:text-slate-400">
+                  Preview unavailable for this image file.
+                </div>
+              )}
+
+              {hasPrev && (
+                <button
+                  onClick={() => onSelectNode(galleryNodes[currentIdx - 1])}
+                  aria-label="Previous file"
+                  className="absolute left-4 top-1/2 -translate-y-1/2 p-2.5 rounded-full bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 shadow-md hover:bg-white dark:hover:bg-slate-800"
+                >
+                  <ChevronLeft className="w-5 h-5" />
+                </button>
+              )}
+              {hasNext && (
+                <button
+                  onClick={() => onSelectNode(galleryNodes[currentIdx + 1])}
+                  aria-label="Next file"
+                  className="absolute right-4 top-1/2 -translate-y-1/2 p-2.5 rounded-full bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 shadow-md hover:bg-white dark:hover:bg-slate-800"
+                >
+                  <ChevronRight className="w-5 h-5" />
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* 5. SVG Visual Preview */}
+          {isSvg && viewMode === 'preview' && (
+            <div className="w-full h-full min-h-[420px] flex items-center justify-center p-8">
+              <iframe
+                title={node.name}
+                sandbox=""
+                srcDoc={`<!doctype html><html><body style="margin:0;display:flex;align-items:center;justify-content:center;min-height:100vh;background:transparent;">${textDraft}</body></html>`}
+                className="w-full h-[65vh] border border-slate-200 dark:border-slate-800 rounded-xl bg-white"
+              />
+            </div>
+          )}
+
+          {/* 6. Markdown Rendered Preview */}
+          {isMd && viewMode === 'preview' && (
+            <div className="p-6 sm:p-10 bg-white dark:bg-[#161B22] min-h-full">
+              <article className="max-w-3xl mx-auto text-[15px] leading-relaxed text-slate-800 dark:text-slate-200 [&_h1]:font-display [&_h1]:text-2xl [&_h1]:font-bold [&_h1]:mb-4 [&_h1]:pb-2 [&_h1]:border-b [&_h1]:border-slate-200 [&_h1]:dark:border-slate-800 [&_h2]:font-display [&_h2]:text-xl [&_h2]:font-semibold [&_h2]:mt-6 [&_h2]:mb-2 [&_h3]:font-semibold [&_h3]:mt-4 [&_h3]:mb-1.5 [&_p]:mb-3 [&_ul]:list-disc [&_ul]:pl-6 [&_ul]:mb-3 [&_ol]:list-decimal [&_ol]:pl-6 [&_ol]:mb-3 [&_li]:mb-1 [&_code]:font-mono [&_code]:text-[13px] [&_code]:bg-slate-100 [&_code]:dark:bg-slate-800 [&_code]:px-1.5 [&_code]:py-0.5 [&_code]:rounded [&_pre]:bg-slate-900 [&_pre]:text-slate-100 [&_pre]:p-4 [&_pre]:rounded-lg [&_pre]:overflow-x-auto [&_pre]:my-4 [&_pre_code]:bg-transparent [&_pre_code]:p-0 [&_blockquote]:border-l-2 [&_blockquote]:border-slate-300 [&_blockquote]:pl-4 [&_blockquote]:italic [&_blockquote]:text-slate-500 [&_table]:w-full [&_table]:border-collapse [&_table]:my-4 [&_td]:border [&_td]:border-slate-200 [&_td]:dark:border-slate-700 [&_td]:px-3 [&_td]:py-1.5 [&_th]:border [&_th]:border-slate-200 [&_th]:dark:border-slate-700 [&_th]:px-3 [&_th]:py-1.5 [&_th]:bg-slate-50 [&_th]:dark:bg-slate-800 [&_a]:text-blue-600 [&_a]:underline">
+                <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                  {textDraft || '*Empty Markdown file*'}
+                </ReactMarkdown>
+              </article>
+            </div>
+          )}
+
+          {/* 7. HTML Sandboxed Live Preview */}
+          {isHtml && viewMode === 'preview' && (
+            <div className="w-full h-full min-h-[460px] p-4 bg-slate-100 dark:bg-[#0E1117]">
+              <iframe
+                title={`Preview ${node.name}`}
+                sandbox=""
+                srcDoc={textDraft}
+                className="w-full h-full min-h-[460px] rounded-xl border border-slate-200 dark:border-slate-800 bg-white"
+              />
+            </div>
+          )}
+
+          {/* 8. CodeMirror 6 Syntax-Highlighted Code & Text Editor */}
+          {editable &&
+            !isPdf &&
+            !isDocx &&
+            ((!isSheet && !isMd && !isHtml && !isSvg) || viewMode === 'editor') && (
+              textLoading ? (
+                <div className="min-h-[420px] flex items-center justify-center text-sm text-slate-500 dark:text-slate-400">
+                  Loading file contents…
+                </div>
+              ) : (
+                <CodeEditor
+                  filename={node.name}
+                  value={textDraft}
+                  dirty={textDirty}
+                  onChange={(next) => {
+                    setTextDraft(next);
+                    setTextDirty(true);
+                  }}
+                  onSave={handleSaveCurrent}
+                />
+              )
+            )}
+
+          {/* 9. Audio Player */}
+          {category === 'audio' && !editable && (
+            <div className="min-h-[380px] flex flex-col items-center justify-center p-8 text-center">
+              <div className="w-16 h-16 rounded-2xl bg-violet-100 dark:bg-violet-500/15 text-violet-600 dark:text-violet-400 flex items-center justify-center mb-4">
+                <span className="font-mono text-sm font-semibold uppercase">{rawExt || 'AUDIO'}</span>
+              </div>
+              <h3 className="font-display text-lg font-semibold text-slate-900 dark:text-white">
+                {node.name}
+              </h3>
+              <p className="mt-1 text-sm text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                {formatBytes(node.size)}
+                {node.durationLabel ? ` · ${node.durationLabel}` : ''}
+              </p>
+              {previewUrl ? (
+                <audio controls src={previewUrl} className="mt-6 w-full max-w-md" />
+              ) : (
+                <p className="mt-6 text-xs text-slate-500 dark:text-slate-400 max-w-sm">
+                  Sample audio entry. Upload any MP3, WAV, FLAC, M4A, or OGG file to play it here.
+                </p>
+              )}
+            </div>
+          )}
+
+          {/* 10. Video Player */}
+          {category === 'videos' && !editable && (
+            <div className="min-h-[420px] flex flex-col items-center justify-center p-6">
+              {previewUrl ? (
+                <video
+                  controls
+                  src={previewUrl}
+                  className="max-w-full max-h-[70vh] rounded-xl bg-black shadow-lg"
+                />
+              ) : (
+                <div className="text-center p-8">
+                  <div className="w-16 h-16 rounded-2xl bg-rose-100 dark:bg-rose-500/15 text-rose-600 dark:text-rose-400 flex items-center justify-center mx-auto mb-4">
+                    <span className="font-mono text-sm font-semibold uppercase">{rawExt || 'VIDEO'}</span>
+                  </div>
+                  <h3 className="font-display text-lg font-semibold text-slate-900 dark:text-white">
+                    {node.name}
+                  </h3>
+                  <p className="mt-1 text-sm text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                    {formatBytes(node.size)}
+                    {node.dimensions ? ` · ${node.dimensions}` : ''}
+                    {node.durationLabel ? ` · ${node.durationLabel}` : ''}
+                  </p>
+                  <p className="mt-4 text-xs text-slate-500 dark:text-slate-400 max-w-sm mx-auto">
+                    Sample video entry. Upload any MP4, WebM, or MOV video to stream it directly.
+                  </p>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* 11. ZIP Archive Inspector */}
+          {isZip && (
+            <div className="p-6 max-w-3xl mx-auto space-y-4">
+              <div className="flex items-center justify-between gap-4 bg-white dark:bg-[#161B22] border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-10 h-10 rounded-lg bg-orange-50 dark:bg-orange-500/10 text-orange-600 dark:text-orange-400 flex items-center justify-center shrink-0">
+                    <FileArchive className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-[14px] font-semibold text-slate-900 dark:text-white truncate">
+                      {node.name}
+                    </div>
+                    <div className="text-[12px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                      ZIP Archive · {formatBytes(node.size)}
+                    </div>
+                  </div>
+                </div>
+                {node.hasBlob && (
+                  <button
+                    onClick={() => {
+                      onExtractZip(node);
+                      onClose();
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium bg-[#1D6FD8] text-white hover:bg-blue-700 whitespace-nowrap shrink-0"
+                  >
+                    <FolderOpen className="w-4 h-4" />
+                    <span>Extract Here</span>
+                  </button>
+                )}
+              </div>
+
+              {node.hasBlob ? (
+                <div className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+                  {zipLoading ? (
+                    <div className="p-6 text-sm text-slate-500 dark:text-slate-400">
+                      Reading archive contents…
+                    </div>
+                  ) : zipEntries && zipEntries.length > 0 ? (
+                    <div className="divide-y divide-slate-100 dark:divide-slate-800/70">
+                      {zipEntries.map((entry) => (
+                        <div
+                          key={entry.name}
+                          className="flex items-center justify-between gap-3 px-4 py-2.5 text-[13px]"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            {entry.isDir ? (
+                              <Folder className="w-4 h-4 text-amber-500 shrink-0" />
+                            ) : (
+                              <FileArchive className="w-4 h-4 text-slate-400 shrink-0" />
+                            )}
+                            <span className="font-mono text-slate-800 dark:text-slate-200 truncate">
+                              {entry.name}
+                            </span>
+                          </div>
+                          {!entry.isDir && (
+                            <span className="font-mono tabular-nums text-[12px] text-slate-400 shrink-0">
+                              {formatBytes(entry.size)}
+                            </span>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="p-6 text-sm text-slate-500 dark:text-slate-400">
+                      No entries found in this archive.
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-slate-800 rounded-xl p-6 text-sm text-slate-500 dark:text-slate-400 text-center">
+                  Sample archive entry. Compress files inside FS File Manager or upload a real `.zip` file to browse and extract its contents.
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* 12. APK Package Inspector (+ optional Hex view) */}
+          {isApk && (
+            viewMode === 'hex' && activeBlob ? (
+              <HexViewer blob={activeBlob} totalSize={node.size} />
+            ) : (
+              <div className="p-6 max-w-xl mx-auto">
+                <div className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
+                  <div className="flex items-center gap-4">
+                    <div className="w-14 h-14 rounded-2xl bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+                      <Package className="w-7 h-7" />
+                    </div>
+                    <div className="min-w-0">
+                      <h3 className="font-display text-lg font-semibold text-slate-900 dark:text-white truncate">
+                        {node.name}
+                      </h3>
+                      <p className="text-[12.5px] font-mono text-slate-500 dark:text-slate-400 truncate">
+                        {node.apkMeta?.packageName || 'Android Application Package'}
+                      </p>
+                    </div>
+                  </div>
+
+                  {node.apkMeta && (
+                    <>
+                      <div className="grid grid-cols-2 gap-4 pt-4 border-t border-slate-100 dark:border-slate-800 text-[13px]">
+                        <div>
+                          <div className="text-slate-400 dark:text-slate-500 text-[12px]">Version</div>
+                          <div className="font-mono font-medium text-slate-900 dark:text-white">
+                            {node.apkMeta.versionName} ({node.apkMeta.versionCode})
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-slate-400 dark:text-slate-500 text-[12px]">Minimum OS</div>
+                          <div className="font-medium text-slate-900 dark:text-white">
+                            {node.apkMeta.minSdk}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-slate-400 dark:text-slate-500 text-[12px]">Package Size</div>
+                          <div className="font-mono tabular-nums font-medium text-slate-900 dark:text-white">
+                            {formatBytes(node.size)}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="pt-4 border-t border-slate-100 dark:border-slate-800">
+                        <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-slate-700 dark:text-slate-300 mb-2">
+                          <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                          <span>Requested Permissions</span>
+                        </div>
+                        <ul className="space-y-1 text-[12.5px] font-mono text-slate-600 dark:text-slate-400">
+                          {node.apkMeta.permissions.map((perm) => (
+                            <li key={perm}>{perm}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    </>
+                  )}
+                </div>
+              </div>
+            )
+          )}
+
+          {/* 13. Universal Binary Hex Viewer Fallback */}
+          {canShowHexFallback && (
+            activeBlob ? (
+              <HexViewer blob={activeBlob} totalSize={node.size} />
+            ) : (
+              <div className="min-h-[380px] flex flex-col items-center justify-center p-8 text-center">
+                <div className="w-16 h-16 rounded-2xl bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-300 flex items-center justify-center mb-4 font-mono text-sm font-semibold uppercase">
+                  {rawExt || 'BIN'}
+                </div>
+                <h3 className="font-display text-lg font-semibold text-slate-900 dark:text-white">
+                  {node.name}
+                </h3>
+                <p className="mt-1 text-sm text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                  {formatBytes(node.size)} · {node.mimeType}
+                </p>
+                <button
+                  onClick={() => onDownload(node)}
+                  className="mt-5 inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium bg-[#1D6FD8] text-white hover:bg-blue-700"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>Download File</span>
+                </button>
+              </div>
+            )
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

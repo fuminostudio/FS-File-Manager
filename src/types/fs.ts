@@ -1,0 +1,96 @@
+export type FileCategory =
+  | 'images'
+  | 'audio'
+  | 'videos'
+  | 'documents'
+  | 'archives'
+  | 'apks'
+  | 'other';
+
+export type NodeKind = 'folder' | 'file';
+
+export type StorageVolumeId = 'internal' | 'sdcard';
+
+export interface ApkMetadata {
+  packageName: string;
+  versionName: string;
+  versionCode: number;
+  minSdk: string;
+  permissions: string[];
+}
+
+export interface FileNode {
+  id: string;
+  name: string;
+  kind: NodeKind;
+  parentId: string | null;
+  volumeId: StorageVolumeId;
+  size: number; // bytes
+  mimeType: string;
+  category?: FileCategory;
+  createdAt: number;
+  modifiedAt: number;
+  starred?: boolean;
+  trashed?: boolean;
+  trashedAt?: number;
+  originalParentId?: string | null;
+  /** True when binary content is stored in IndexedDB under node.id */
+  hasBlob?: boolean;
+  /** Inline text content for lightweight editable text files */
+  textContent?: string;
+  /** Bundled preview asset URL (for starter photos) */
+  previewUrl?: string;
+  /** Optional APK inspection metadata */
+  apkMeta?: ApkMetadata;
+  /** Optional media duration label for sample audio/video files */
+  durationLabel?: string;
+  /** Optional image dimension metadata */
+  dimensions?: string;
+  /** Flag marking virtual sample files that can synthesize downloadable content */
+  isSample?: boolean;
+}
+
+export type NavSection =
+  | 'home'
+  | 'internal'
+  | 'sdcard'
+  | 'images'
+  | 'audio'
+  | 'videos'
+  | 'documents'
+  | 'archives'
+  | 'apks'
+  | 'downloads'
+  | 'favorites'
+  | 'recent'
+  | 'trash'
+  | 'analyzer';
+
+export type ViewMode = 'list' | 'grid';
+export type SortKey = 'name' | 'size' | 'modifiedAt' | 'type';
+export type SortDir = 'asc' | 'desc';
+
+export interface ClipboardState {
+  mode: 'copy' | 'cut';
+  nodeIds: string[];
+}
+
+export interface AppSettings {
+  theme: 'light' | 'dark';
+  viewMode: ViewMode;
+  sortKey: SortKey;
+  sortDir: SortDir;
+  showHidden: boolean;
+  dualPane: boolean;
+}
+
+export interface StorageVolumeInfo {
+  id: StorageVolumeId;
+  label: string;
+  rootPath: string;
+  rootId: string;
+  /** Nominal total capacity in bytes for realistic usage visualization */
+  capacityBytes: number;
+  /** Reserved OS/system overhead bytes so Internal Storage reflects realistic device use */
+  systemReservedBytes: number;
+}

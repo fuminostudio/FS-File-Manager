@@ -1,0 +1,183 @@
+import React, { useEffect, useState } from 'react';
+import {
+  File,
+  FileArchive,
+  FileAudio,
+  FileCode2,
+  FileImage,
+  FileSpreadsheet,
+  FileText,
+  FileVideo,
+  Package,
+} from 'lucide-react';
+import { FileNode } from '../types/fs';
+import { getBlob } from '../db/storage';
+import { detectCategory, getExtension } from '../utils/format';
+
+/** Hook that resolves a display URL for image nodes (either bundled previewUrl or IndexedDB blob). */
+export function useNodePreviewUrl(node: FileNode | null): string | null {
+  const [url, setUrl] = useState<string | null>(node?.previewUrl || null);
+
+  useEffect(() => {
+    if (!node) {
+      setUrl(null);
+      return;
+    }
+    if (node.previewUrl) {
+      setUrl(node.previewUrl);
+      return;
+    }
+    if (!node.hasBlob) {
+      setUrl(null);
+      return;
+    }
+    const category = node.category || detectCategory(node.name, node.mimeType);
+    if (!['images', 'audio', 'videos'].includes(category) && node.mimeType !== 'application/pdf') {
+      setUrl(null);
+      return;
+    }
+
+    let cancelled = false;
+    let objectUrl: string | null = null;
+    getBlob(node.id).then((blob) => {
+      if (cancelled || !blob) return;
+      objectUrl = URL.createObjectURL(blob);
+      setUrl(objectUrl);
+    });
+
+    return () => {
+      cancelled = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [node?.id, node?.previewUrl, node?.hasBlob, node?.category, node?.name, node?.mimeType]);
+
+  return url;
+}
+
+/** Iconic solid Material amber folder SVG matching classic EX File Manager */
+const ExFolderGlyph: React.FC<{ className?: string; hidden?: boolean }> = ({
+  className = 'w-9 h-9',
+  hidden = false,
+}) => (
+  <svg
+    viewBox="0 0 40 40"
+    fill="none"
+    className={`${className} ${hidden ? 'opacity-60' : ''}`}
+    aria-hidden="true"
+  >
+    <path
+      d="M4 10C4 7.79086 5.79086 6 8 6H15.3431C16.404 6 17.4214 6.42143 18.1716 7.17157L20.4142 9.41421C20.7893 9.78929 21.298 10 21.8284 10H32C34.2091 10 36 11.7909 36 14V30C36 32.2091 34.2091 34 32 34H8C5.79086 34 4 32.2091 4 30V10Z"
+      fill="#F5B427"
+    />
+    <path
+      d="M4 14C4 12.8954 4.89543 12 6 12H34C35.1046 12 36 12.8954 36 14V30C36 32.2091 34.2091 34 32 34H8C5.79086 34 4 32.2091 4 30V14Z"
+      fill="#FFC94A"
+    />
+  </svg>
+);
+
+interface FileIconProps {
+  node: FileNode;
+  size?: 'sm' | 'md' | 'lg';
+  showThumbnail?: boolean;
+}
+
+const SIZE_CLASSES = {
+  sm: { box: 'w-8 h-8', icon: 'w-6 h-6', folder: 'w-8 h-8' },
+  md: { box: 'w-10 h-10', icon: 'w-7 h-7', folder: 'w-10 h-10' },
+  lg: { box: 'w-full h-24', icon: 'w-12 h-12', folder: 'w-16 h-16' },
+};
+
+export const FileIcon: React.FC<FileIconProps> = ({
+  node,
+  size = 'md',
+  showThumbnail = true,
+}) => {
+  const [imgFailed, setImgFailed] = useState(false);
+  const category = node.category || detectCategory(node.name, node.mimeType);
+  const ext = getExtension(node.name);
+  const previewUrl = useNodePreviewUrl(
+    showThumbnail && node.kind === 'file' && category === 'images' ? node : null
+  );
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [previewUrl]);
+
+  const cls = SIZE_CLASSES[size];
+
+  if (node.kind === 'folder') {
+    const isHidden = node.name.startsWith('.');
+    return (
+      <div className={`${cls.box} flex items-center justify-center shrink-0`}>
+        <ExFolderGlyph className={cls.folder} hidden={isHidden} />
+      </div>
+    );
+  }
+
+  if (showThumbnail && category === 'images' && previewUrl && !imgFailed) {
+    return (
+      <div
+        className={`${cls.box} ${size === 'lg' ? 'h-28 rounded-lg' : 'rounded-md'} overflow-hidden shrink-0 bg-slate-100 dark:bg-slate-800`}
+      >
+        <img
+          src={previewUrl}
+          alt={node.name}
+          referrerPolicy="no-referrer"
+          loading="lazy"
+          onError={() => setImgFailed(true)}
+          className="w-full h-full object-cover"
+        />
+      </div>
+    );
+  }
+
+  const isCode = [
+    'json', 'js', 'ts', 'tsx', 'jsx', 'html', 'css', 'xml', 'yaml', 'yml', 'py', 'sh', 'sql', 'rs', 'go', 'java', 'kt', 'cpp', 'c', 'php',
+  ].includes(ext);
+  const isSheet = ['csv', 'tsv', 'xls', 'xlsx', 'ods'].includes(ext);
+
+  let Icon = File;
+  let colorCls = 'text-slate-500 dark:text-slate-400';
+
+  if (category === 'images') {
+    Icon = FileImage;
+    colorCls = 'text-sky-500 dark:text-sky-400';
+  } else if (category === 'audio') {
+    Icon = FileAudio;
+    colorCls = 'text-violet-500 dark:text-violet-400';
+  } else if (category === 'videos') {
+    Icon = FileVideo;
+    colorCls = 'text-rose-500 dark:text-rose-400';
+  } else if (category === 'archives') {
+    Icon = FileArchive;
+    colorCls = 'text-orange-500 dark:text-orange-400';
+  } else if (category === 'apks') {
+    Icon = Package;
+    colorCls = 'text-emerald-500 dark:text-emerald-400';
+  } else if (isSheet) {
+    Icon = FileSpreadsheet;
+    colorCls = 'text-teal-600 dark:text-teal-400';
+  } else if (isCode) {
+    Icon = FileCode2;
+    colorCls = 'text-indigo-500 dark:text-indigo-400';
+  } else if (category === 'documents') {
+    Icon = FileText;
+    colorCls = 'text-blue-600 dark:text-blue-400';
+  }
+
+  return (
+    <div
+      className={`${cls.box} flex flex-col items-center justify-center shrink-0 ${colorCls} ${
+        node.name.startsWith('.') ? 'opacity-65' : ''
+      }`}
+    >
+      <Icon className={cls.icon} strokeWidth={1.75} />
+      {size === 'lg' && ext && (
+        <span className="mt-1 text-[11px] font-mono font-medium uppercase tracking-wide text-slate-400 dark:text-slate-500">
+          {ext.slice(0, 6)}
+        </span>
+      )}
+    </div>
+  );
+};

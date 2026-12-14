@@ -1,0 +1,6 @@
+{
+  "name": "EX File Manager",
+  "description": "A fast, modern file explorer inspired by EX File Manager with storage analysis, dual-pane browsing, file previews, and zip tools.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

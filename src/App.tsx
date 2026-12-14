@@ -1,0 +1,1819 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Archive,
+  ArrowUpDown,
+  ClipboardCopy,
+  ClipboardPaste,
+  Columns2,
+  Edit3,
+  Eye,
+  EyeOff,
+  FolderInput,
+  FolderPlus,
+  LayoutGrid,
+  List,
+  Menu,
+  RotateCcw,
+  Scissors,
+  Search,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import {
+  AppSettings,
+  ClipboardState,
+  FileCategory,
+  FileNode,
+  NavSection,
+  SortKey,
+  StorageVolumeId,
+} from './types/fs';
+import { createSeedNodes, VOLUMES } from './data/seedData';
+import {
+  deleteBlob,
+  getBlob,
+  loadNodes,
+  loadSettings,
+  putBlob,
+  saveNodes,
+  saveSettings,
+} from './db/storage';
+import {
+  buildNodePath,
+  CATEGORY_LABELS,
+  createNodeId,
+  detectCategory,
+  getExtension,
+  inferMimeType,
+  isPdfFile,
+  resolveUniqueName,
+  triggerDownload,
+} from './utils/format';
+import { createZipFromNodes, extractZipBlob } from './utils/zipUtils';
+import { generateSampleManualPdfBlob } from './utils/sampleContent';
+import { Sidebar } from './components/Sidebar';
+import { HomeDashboard } from './components/HomeDashboard';
+import { ExplorerPane, PaneContext } from './components/ExplorerPane';
+import { StorageAnalyzer } from './components/StorageAnalyzer';
+import { PreviewModal } from './components/PreviewModal';
+import {
+  ConfirmModal,
+  CreateModal,
+  FolderPickerModal,
+  PropertiesDrawer,
+  RenameModal,
+} from './components/Modals';
+import { PermissionModal } from './components/PermissionModal';
+
+const PERMISSION_STORAGE_KEY = 'fsfm_storage_permission_v1';
+type StoragePermissionStatus = 'undecided' | 'granted' | 'denied';
+
+function loadInitialNodes(): FileNode[] {
+  const saved = loadNodes();
+  if (!saved) return createSeedNodes();
+  const hasAndroid = saved.some((n) => n.id === 'f-android');
+  if (!hasAndroid) return saved;
+  const existingIds = new Set(saved.map((n) => n.id));
+  const seed = createSeedNodes();
+  const missingAndroidDirs = seed.filter(
+    (n) =>
+      ['f-android-data', 'f-android-media', 'f-android-media-sample', 'f-android-obb'].includes(
+        n.id
+      ) && !existingIds.has(n.id)
+  );
+  return missingAndroidDirs.length > 0 ? [...saved, ...missingAndroidDirs] : saved;
+}
+
+function loadPermissionStatus(): StoragePermissionStatus {
+  try {
+    const val = localStorage.getItem(PERMISSION_STORAGE_KEY);
+    if (val === 'granted' || val === 'denied' || val === 'undecided') return val;
+  } catch {
+    // ignore
+  }
+  return 'undecided';
+}
+
+function detectNativeAndroid(): boolean {
+  if (typeof window === 'undefined') return false;
+  const bridge = window.FSNativeBridge;
+  if (bridge?.isAndroid?.()) return true;
+  const cap = (window as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor;
+  return Boolean(cap?.isNativePlatform?.());
+}
+
+interface ToastMessage {
+  id: number;
+  text: string;
+}
+
+interface PaneHistory {
+  stack: string[];
+  index: number;
+}
+
+function getSectionContext(section: NavSection, folderId: string, nodesById: Record<string, FileNode>): PaneContext {
+  switch (section) {
+    case 'internal':
+    case 'sdcard': {
+      const node = nodesById[folderId];
+      return { mode: 'folder', folderId, title: node?.name || 'Storage' };
+    }
+    case 'downloads':
+      return { mode: 'downloads', folderId: 'f-download', title: 'Downloads' };
+    case 'images':
+    case 'audio':
+    case 'videos':
+    case 'documents':
+    case 'archives':
+    case 'apks':
+      return { mode: 'category', category: section, title: CATEGORY_LABELS[section] };
+    case 'favorites':
+      return { mode: 'favorites', title: 'Favorites' };
+    case 'recent':
+      return { mode: 'recent', title: 'Recent Files' };
+    case 'trash':
+      return { mode: 'trash', title: 'Recycle Bin' };
+    default:
+      return { mode: 'folder', folderId: 'root-internal', title: 'Internal Storage' };
+  }
+}
+
+export default function App() {
+  const [nodes, setNodes] = useState<FileNode[]>(() => loadInitialNodes());
+  const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
+  const [activeSection, setActiveSection] = useState<NavSection>('home');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [isNativeAndroid] = useState<boolean>(() => detectNativeAndroid());
+  const [permissionStatus, setPermissionStatus] = useState<StoragePermissionStatus>(() =>
+    loadPermissionStatus()
+  );
+  const [permissionOpen, setPermissionOpen] = useState<boolean>(
+    () => loadPermissionStatus() === 'undecided'
+  );
+
+  // Dual pane history state
+  const [primaryHistory, setPrimaryHistory] = useState<PaneHistory>({
+    stack: ['root-internal'],
+    index: 0,
+  });
+  const [secondaryHistory, setSecondaryHistory] = useState<PaneHistory>({
+    stack: ['root-sdcard'],
+    index: 0,
+  });
+  const [activePane, setActivePane] = useState<'primary' | 'secondary'>('primary');
+
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [clipboard, setClipboard] = useState<ClipboardState | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+
+  // Modals & drawers
+  const [previewState, setPreviewState] = useState<{
+    nodeId: string;
+    galleryIds: string[];
+  } | null>(null);
+  const [createModal, setCreateModal] = useState<{
+    open: boolean;
+    mode: 'folder' | 'file';
+    parentId: string;
+  }>({ open: false, mode: 'folder', parentId: 'root-internal' });
+  const [renameNode, setRenameNode] = useState<FileNode | null>(null);
+  const [pickerModal, setPickerModal] = useState<{
+    open: boolean;
+    mode: 'move' | 'copy';
+    ids: string[];
+  }>({ open: false, mode: 'move', ids: [] });
+  const [propertiesNodeId, setPropertiesNodeId] = useState<string | null>(null);
+  const [confirmModal, setConfirmModal] = useState<{
+    open: boolean;
+    title: string;
+    description: string;
+    confirmLabel: string;
+    action: () => void;
+  }>({ open: false, title: '', description: '', confirmLabel: 'Delete', action: () => {} });
+
+  // Hidden file/folder upload inputs
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
+  const uploadTargetRef = useRef<string>('root-internal');
+
+  // Toast feedback
+  const [toast, setToast] = useState<ToastMessage | null>(null);
+  const toastTimer = useRef<number | null>(null);
+
+  const showToast = useCallback((text: string) => {
+    setToast({ id: Date.now(), text });
+    if (toastTimer.current) window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => setToast(null), 3200);
+  }, []);
+
+  // Persist nodes & settings
+  useEffect(() => {
+    saveNodes(nodes);
+  }, [nodes]);
+
+  useEffect(() => {
+    saveSettings(settings);
+    document.documentElement.classList.toggle('dark', settings.theme === 'dark');
+  }, [settings]);
+
+  // Apply native Android safe-area class and sync native storage permission status
+  useEffect(() => {
+    document.documentElement.classList.toggle('is-native-android', isNativeAndroid);
+
+    const syncNativePermission = () => {
+      const hasNativePerm = window.FSNativeBridge?.hasStoragePermission?.();
+      if (hasNativePerm === true) {
+        setPermissionStatus('granted');
+        setPermissionOpen(false);
+        try {
+          localStorage.setItem(PERMISSION_STORAGE_KEY, 'granted');
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    if (isNativeAndroid) {
+      syncNativePermission();
+      window.addEventListener('focus', syncNativePermission);
+      return () => window.removeEventListener('focus', syncNativePermission);
+    }
+  }, [isNativeAndroid]);
+
+  const nodesById = useMemo(() => {
+    const map: Record<string, FileNode> = {};
+    for (const n of nodes) map[n.id] = n;
+    return map;
+  }, [nodes]);
+
+  const primaryFolderId = primaryHistory.stack[primaryHistory.index] || 'root-internal';
+  const secondaryFolderId = secondaryHistory.stack[secondaryHistory.index] || 'root-sdcard';
+
+  // Active target folder for uploads / new folders / paste
+  const activeTargetFolderId = useMemo(() => {
+    if (settings.dualPane && activePane === 'secondary') {
+      return nodesById[secondaryFolderId] ? secondaryFolderId : 'root-sdcard';
+    }
+    if (activeSection === 'downloads') return 'f-download';
+    if (activeSection === 'internal' || activeSection === 'sdcard') {
+      return nodesById[primaryFolderId] ? primaryFolderId : activeSection === 'sdcard' ? 'root-sdcard' : 'root-internal';
+    }
+    return 'root-internal';
+  }, [settings.dualPane, activePane, activeSection, primaryFolderId, secondaryFolderId, nodesById]);
+
+  // Helper to collect a node + all its descendants
+  const collectSubtreeIds = useCallback(
+    (rootIds: string[]): Set<string> => {
+      const result = new Set<string>(rootIds);
+      const queue = [...rootIds];
+      while (queue.length > 0) {
+        const cur = queue.shift()!;
+        for (const n of nodes) {
+          if (n.parentId === cur && !result.has(n.id)) {
+            result.add(n.id);
+            if (n.kind === 'folder') queue.push(n.id);
+          }
+        }
+      }
+      return result;
+    },
+    [nodes]
+  );
+
+  // Live volume & category statistics
+  const { volumeStats, volumeUsedBytes, categoryStats, sidebarCounts, recentFiles } = useMemo(() => {
+    const makeEmptyCats = (): Record<FileCategory, number> => ({
+      images: 0,
+      audio: 0,
+      videos: 0,
+      documents: 0,
+      archives: 0,
+      apks: 0,
+      other: 0,
+    });
+
+    const volStats: Record<
+      string,
+      {
+        usedBytes: number;
+        fileBytes: number;
+        fileCount: number;
+        folderCount: number;
+        byCategory: Record<FileCategory, number>;
+      }
+    > = {};
+
+    for (const v of VOLUMES) {
+      volStats[v.id] = {
+        usedBytes: v.systemReservedBytes,
+        fileBytes: 0,
+        fileCount: 0,
+        folderCount: 0,
+        byCategory: makeEmptyCats(),
+      };
+    }
+
+    const catStats: Record<FileCategory | 'downloads' | 'trash', { count: number; bytes: number }> = {
+      images: { count: 0, bytes: 0 },
+      audio: { count: 0, bytes: 0 },
+      videos: { count: 0, bytes: 0 },
+      documents: { count: 0, bytes: 0 },
+      archives: { count: 0, bytes: 0 },
+      apks: { count: 0, bytes: 0 },
+      other: { count: 0, bytes: 0 },
+      downloads: { count: 0, bytes: 0 },
+      trash: { count: 0, bytes: 0 },
+    };
+
+    let favoritesCount = 0;
+    const filesForRecent: FileNode[] = [];
+
+    for (const n of nodes) {
+      if (n.trashed) {
+        catStats.trash.count += 1;
+        if (n.kind === 'file') catStats.trash.bytes += n.size;
+        continue;
+      }
+
+      if (n.starred) favoritesCount += 1;
+
+      const vs = volStats[n.volumeId];
+      if (n.kind === 'folder') {
+        if (n.parentId !== null && vs) vs.folderCount += 1;
+      } else {
+        const cat = n.category || detectCategory(n.name, n.mimeType);
+        if (vs) {
+          vs.fileBytes += n.size;
+          vs.usedBytes += n.size;
+          vs.fileCount += 1;
+          vs.byCategory[cat] += n.size;
+        }
+        catStats[cat].count += 1;
+        catStats[cat].bytes += n.size;
+        if (n.parentId === 'f-download') {
+          catStats.downloads.count += 1;
+          catStats.downloads.bytes += n.size;
+        }
+        filesForRecent.push(n);
+      }
+    }
+
+    const usedMap: Record<string, number> = {};
+    for (const v of VOLUMES) usedMap[v.id] = volStats[v.id].usedBytes;
+
+    filesForRecent.sort((a, b) => b.modifiedAt - a.modifiedAt);
+
+    return {
+      volumeStats: volStats,
+      volumeUsedBytes: usedMap,
+      categoryStats: catStats,
+      sidebarCounts: {
+        images: catStats.images.count,
+        audio: catStats.audio.count,
+        videos: catStats.videos.count,
+        documents: catStats.documents.count,
+        archives: catStats.archives.count,
+        apks: catStats.apks.count,
+        downloads: catStats.downloads.count,
+        favorites: favoritesCount,
+        trash: catStats.trash.count,
+      },
+      recentFiles: filesForRecent.slice(0, 12),
+    };
+  }, [nodes]);
+
+  // Navigation helpers
+  const pushPaneHistory = (pane: 'primary' | 'secondary', folderId: string) => {
+    const updater = (prev: PaneHistory): PaneHistory => {
+      if (prev.stack[prev.index] === folderId) return prev;
+      const sliced = prev.stack.slice(0, prev.index + 1);
+      sliced.push(folderId);
+      return { stack: sliced, index: sliced.length - 1 };
+    };
+    if (pane === 'primary') setPrimaryHistory(updater);
+    else setSecondaryHistory(updater);
+  };
+
+  const navigateToFolder = useCallback(
+    (folderId: string, pane: 'primary' | 'secondary' = 'primary') => {
+      const target = nodesById[folderId];
+      if (!target || target.kind !== 'folder') return;
+      pushPaneHistory(pane, folderId);
+      if (pane === 'primary') {
+        setActiveSection(target.volumeId === 'sdcard' ? 'sdcard' : 'internal');
+      }
+      setSelectedIds(new Set());
+      setSearchQuery('');
+    },
+    [nodesById]
+  );
+
+  const handleSelectSection = (section: NavSection) => {
+    setActiveSection(section);
+    setSelectedIds(new Set());
+    setSearchQuery('');
+    if (section === 'internal') {
+      pushPaneHistory('primary', 'root-internal');
+      setActivePane('primary');
+    } else if (section === 'sdcard') {
+      pushPaneHistory('primary', 'root-sdcard');
+      setActivePane('primary');
+    } else if (section === 'downloads') {
+      pushPaneHistory('primary', 'f-download');
+      setActivePane('primary');
+    }
+  };
+
+  const handleToggleDualPane = () => {
+    setSettings((prev) => {
+      const nextDual = !prev.dualPane;
+      if (nextDual && (activeSection === 'home' || activeSection === 'analyzer')) {
+        setActiveSection('internal');
+      }
+      return { ...prev, dualPane: nextDual };
+    });
+  };
+
+  const handleSortChange = (key: SortKey) => {
+    setSettings((prev) => ({
+      ...prev,
+      sortKey: key,
+      sortDir: prev.sortKey === key && prev.sortDir === 'asc' ? 'desc' : 'asc',
+    }));
+  };
+
+  // File Creation
+  const handleCreateNode = (name: string, kind: 'folder' | 'file') => {
+    const parentId = createModal.parentId;
+    const parentNode = nodesById[parentId];
+    const volumeId: StorageVolumeId = parentNode?.volumeId || 'internal';
+    const siblings = new Set(
+      nodes.filter((n) => !n.trashed && n.parentId === parentId).map((n) => n.name)
+    );
+    const uniqueName = resolveUniqueName(name, siblings, kind === 'folder');
+    const now = Date.now();
+    const mimeType = kind === 'folder' ? 'inode/directory' : inferMimeType(uniqueName);
+    const newNode: FileNode = {
+      id: createNodeId(kind === 'folder' ? 'dir' : 'file'),
+      name: uniqueName,
+      kind,
+      parentId,
+      volumeId,
+      size: 0,
+      mimeType,
+      category: kind === 'file' ? detectCategory(uniqueName, mimeType) : undefined,
+      createdAt: now,
+      modifiedAt: now,
+      textContent: kind === 'file' ? '' : undefined,
+    };
+    setNodes((prev) => [...prev, newNode]);
+    showToast(`Created ${kind === 'folder' ? 'folder' : 'file'} "${uniqueName}"`);
+  };
+
+  // Upload real files (from picker or drag-and-drop)
+  const handleImportFiles = useCallback(
+    async (fileList: FileList | File[], targetFolderId: string) => {
+      const files = Array.from(fileList);
+      if (files.length === 0) return;
+
+      const parentNode = nodesById[targetFolderId] || nodesById['root-internal'];
+      const volumeId: StorageVolumeId = parentNode?.volumeId || 'internal';
+      const now = Date.now();
+      const existingNames = new Set(
+        nodes.filter((n) => !n.trashed && n.parentId === parentNode.id).map((n) => n.name)
+      );
+
+      const newNodes: FileNode[] = [];
+      for (const file of files) {
+        const uniqueName = resolveUniqueName(file.name, existingNames, false);
+        existingNames.add(uniqueName);
+        const id = createNodeId('up');
+        const mimeType = file.type || inferMimeType(uniqueName);
+        const category = detectCategory(uniqueName, mimeType);
+        await putBlob(id, file);
+
+        let textContent: string | undefined;
+        if (
+          (mimeType.startsWith('text/') || mimeType === 'application/json') &&
+          file.size < 250 * 1024
+        ) {
+          try {
+            textContent = await file.text();
+          } catch {
+            // ignore
+          }
+        }
+
+        newNodes.push({
+          id,
+          name: uniqueName,
+          kind: 'file',
+          parentId: parentNode.id,
+          volumeId,
+          size: file.size,
+          mimeType,
+          category,
+          createdAt: now,
+          modifiedAt: file.lastModified || now,
+          hasBlob: true,
+          textContent,
+        });
+      }
+
+      setNodes((prev) => [...prev, ...newNodes]);
+      showToast(
+        `Uploaded ${newNodes.length} ${newNodes.length === 1 ? 'file' : 'files'} to ${parentNode.name}`
+      );
+      if (activeSection === 'home' || activeSection === 'analyzer') {
+        navigateToFolder(parentNode.id, 'primary');
+      }
+    },
+    [nodes, nodesById, showToast, activeSection, navigateToFolder]
+  );
+
+  // Import a real local folder via File System Access API (with webkitdirectory fallback)
+  const handleOpenLocalFolder = async () => {
+    const pickerFn = (window as unknown as {
+      showDirectoryPicker?: () => Promise<{
+        name: string;
+        values: () => AsyncIterable<{
+          kind: 'file' | 'directory';
+          name: string;
+          getFile?: () => Promise<File>;
+          values?: () => AsyncIterable<unknown>;
+        }>;
+      }>;
+    }).showDirectoryPicker;
+
+    if (pickerFn) {
+      try {
+        const dirHandle = await pickerFn();
+        const rootFolderId = createNodeId('dir');
+        const now = Date.now();
+        const existingNames = new Set(
+          nodes.filter((n) => !n.trashed && n.parentId === 'root-internal').map((n) => n.name)
+        );
+        const rootFolderName = resolveUniqueName(dirHandle.name, existingNames, true);
+        const createdNodes: FileNode[] = [
+          {
+            id: rootFolderId,
+            name: rootFolderName,
+            kind: 'folder',
+            parentId: 'root-internal',
+            volumeId: 'internal',
+            size: 0,
+            mimeType: 'inode/directory',
+            createdAt: now,
+            modifiedAt: now,
+          },
+        ];
+
+        let importedFiles = 0;
+        const MAX_FILES = 150;
+
+        const walk = async (handle: typeof dirHandle, parentId: string, depth: number) => {
+          if (depth > 4 || importedFiles >= MAX_FILES) return;
+          for await (const entry of handle.values()) {
+            if (importedFiles >= MAX_FILES) break;
+            if (entry.kind === 'directory') {
+              const subId = createNodeId('dir');
+              createdNodes.push({
+                id: subId,
+                name: entry.name,
+                kind: 'folder',
+                parentId,
+                volumeId: 'internal',
+                size: 0,
+                mimeType: 'inode/directory',
+                createdAt: now,
+                modifiedAt: now,
+              });
+              await walk(entry as typeof dirHandle, subId, depth + 1);
+            } else if (entry.getFile) {
+              const file = await entry.getFile();
+              const id = createNodeId('up');
+              const mimeType = file.type || inferMimeType(file.name);
+              await putBlob(id, file);
+              createdNodes.push({
+                id,
+                name: file.name,
+                kind: 'file',
+                parentId,
+                volumeId: 'internal',
+                size: file.size,
+                mimeType,
+                category: detectCategory(file.name, mimeType),
+                createdAt: now,
+                modifiedAt: file.lastModified || now,
+                hasBlob: true,
+              });
+              importedFiles++;
+            }
+          }
+        };
+
+        await walk(dirHandle, rootFolderId, 0);
+        setNodes((prev) => [...prev, ...createdNodes]);
+        navigateToFolder(rootFolderId, 'primary');
+        showToast(`Imported "${rootFolderName}" (${importedFiles} files)`);
+        return;
+      } catch (err) {
+        if ((err as { name?: string })?.name === 'AbortError') return;
+        // Fall through to webkitdirectory input if blocked (e.g. inside iframe)
+      }
+    }
+
+    folderInputRef.current?.click();
+  };
+
+  const handleFolderInputChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const fileList = e.target.files;
+    if (!fileList || fileList.length === 0) return;
+
+    const files = Array.from(fileList).slice(0, 150);
+    const now = Date.now();
+    const folderIdMap = new Map<string, string>();
+    const createdNodes: FileNode[] = [];
+    const rootExistingNames = new Set(
+      nodes.filter((n) => !n.trashed && n.parentId === 'root-internal').map((n) => n.name)
+    );
+
+    let topFolderId = 'root-internal';
+    const ensurePath = (relDir: string): string => {
+      if (!relDir) return 'root-internal';
+      const existing = folderIdMap.get(relDir);
+      if (existing) return existing;
+      const parts = relDir.split('/');
+      const name = parts.pop()!;
+      const parentPath = parts.join('/');
+      const parentId = ensurePath(parentPath);
+      const finalName =
+        parentId === 'root-internal'
+          ? resolveUniqueName(name, rootExistingNames, true)
+          : name;
+      if (parentId === 'root-internal') rootExistingNames.add(finalName);
+
+      const id = createNodeId('dir');
+      folderIdMap.set(relDir, id);
+      if (parentId === 'root-internal' && topFolderId === 'root-internal') {
+        topFolderId = id;
+      }
+      createdNodes.push({
+        id,
+        name: finalName,
+        kind: 'folder',
+        parentId,
+        volumeId: 'internal',
+        size: 0,
+        mimeType: 'inode/directory',
+        createdAt: now,
+        modifiedAt: now,
+      });
+      return id;
+    };
+
+    for (const file of files) {
+      const relPath = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
+      const parts = relPath.split('/');
+      const fileName = parts.pop()!;
+      const parentId = ensurePath(parts.join('/'));
+      const id = createNodeId('up');
+      const mimeType = file.type || inferMimeType(fileName);
+      await putBlob(id, file);
+      createdNodes.push({
+        id,
+        name: fileName,
+        kind: 'file',
+        parentId,
+        volumeId: 'internal',
+        size: file.size,
+        mimeType,
+        category: detectCategory(fileName, mimeType),
+        createdAt: now,
+        modifiedAt: file.lastModified || now,
+        hasBlob: true,
+      });
+    }
+
+    setNodes((prev) => [...prev, ...createdNodes]);
+    navigateToFolder(topFolderId, 'primary');
+    showToast(`Imported ${files.length} files from local folder`);
+    e.target.value = '';
+  };
+
+  // Move / Copy helpers
+  const moveNodesToFolder = useCallback(
+    (ids: string[], targetFolderId: string) => {
+      const target = nodesById[targetFolderId];
+      if (!target || target.kind !== 'folder') return;
+      const excluded = collectSubtreeIds(ids);
+      if (excluded.has(targetFolderId)) {
+        showToast('Cannot move a folder into itself');
+        return;
+      }
+
+      const existingNames = new Set(
+        nodes
+          .filter((n) => !n.trashed && n.parentId === targetFolderId && !ids.includes(n.id))
+          .map((n) => n.name)
+      );
+
+      setNodes((prev) =>
+        prev.map((n) => {
+          if (ids.includes(n.id)) {
+            const uniqueName = resolveUniqueName(n.name, existingNames, n.kind === 'folder');
+            existingNames.add(uniqueName);
+            return {
+              ...n,
+              name: uniqueName,
+              parentId: targetFolderId,
+              volumeId: target.volumeId,
+              modifiedAt: Date.now(),
+            };
+          }
+          if (excluded.has(n.id)) {
+            return { ...n, volumeId: target.volumeId };
+          }
+          return n;
+        })
+      );
+
+      setSelectedIds(new Set());
+      setClipboard((prev) => (prev?.mode === 'cut' ? null : prev));
+      showToast(`Moved ${ids.length} ${ids.length === 1 ? 'item' : 'items'} to ${target.name}`);
+    },
+    [nodes, nodesById, collectSubtreeIds, showToast]
+  );
+
+  const copyNodesToFolder = useCallback(
+    async (ids: string[], targetFolderId: string) => {
+      const target = nodesById[targetFolderId];
+      if (!target || target.kind !== 'folder') return;
+      const now = Date.now();
+      const existingNames = new Set(
+        nodes.filter((n) => !n.trashed && n.parentId === targetFolderId).map((n) => n.name)
+      );
+      const clones: FileNode[] = [];
+
+      const cloneRecursive = async (source: FileNode, newParentId: string, isRootItem: boolean) => {
+        const newId = createNodeId(source.kind === 'folder' ? 'dir' : 'file');
+        const newName = isRootItem
+          ? resolveUniqueName(source.name, existingNames, source.kind === 'folder')
+          : source.name;
+        if (isRootItem) existingNames.add(newName);
+
+        let clonedHasBlob = false;
+        if (source.hasBlob) {
+          const b = await getBlob(source.id);
+          if (b) {
+            await putBlob(newId, b);
+            clonedHasBlob = true;
+          }
+        }
+
+        clones.push({
+          ...source,
+          id: newId,
+          name: newName,
+          parentId: newParentId,
+          volumeId: target.volumeId,
+          createdAt: now,
+          modifiedAt: now,
+          hasBlob: clonedHasBlob,
+          starred: false,
+        });
+
+        if (source.kind === 'folder') {
+          const children = nodes.filter((n) => !n.trashed && n.parentId === source.id);
+          for (const child of children) {
+            await cloneRecursive(child, newId, false);
+          }
+        }
+      };
+
+      for (const id of ids) {
+        const src = nodesById[id];
+        if (src) await cloneRecursive(src, targetFolderId, true);
+      }
+
+      setNodes((prev) => [...prev, ...clones]);
+      setSelectedIds(new Set());
+      showToast(`Copied ${ids.length} ${ids.length === 1 ? 'item' : 'items'} to ${target.name}`);
+    },
+    [nodes, nodesById, showToast]
+  );
+
+  const handlePaste = () => {
+    if (!clipboard) return;
+    if (clipboard.mode === 'cut') {
+      moveNodesToFolder(clipboard.nodeIds, activeTargetFolderId);
+    } else {
+      copyNodesToFolder(clipboard.nodeIds, activeTargetFolderId);
+    }
+  };
+
+  // Rename
+  const handleRenameNode = (nodeId: string, newName: string) => {
+    const target = nodesById[nodeId];
+    if (!target) return;
+    const siblings = new Set(
+      nodes
+        .filter((n) => !n.trashed && n.parentId === target.parentId && n.id !== nodeId)
+        .map((n) => n.name)
+    );
+    const uniqueName = resolveUniqueName(newName, siblings, target.kind === 'folder');
+    setNodes((prev) =>
+      prev.map((n) =>
+        n.id === nodeId
+          ? {
+              ...n,
+              name: uniqueName,
+              modifiedAt: Date.now(),
+              mimeType: n.kind === 'file' ? inferMimeType(uniqueName) : n.mimeType,
+              category:
+                n.kind === 'file'
+                  ? detectCategory(uniqueName, inferMimeType(uniqueName))
+                  : undefined,
+            }
+          : n
+      )
+    );
+    showToast(`Renamed to "${uniqueName}"`);
+  };
+
+  // Save edited text file
+  const handleSaveText = async (nodeId: string, content: string) => {
+    const target = nodesById[nodeId];
+    if (!target) return;
+    const blob = new Blob([content], { type: target.mimeType || 'text/plain' });
+    await putBlob(nodeId, blob);
+    setNodes((prev) =>
+      prev.map((n) =>
+        n.id === nodeId
+          ? {
+              ...n,
+              textContent: content,
+              size: blob.size,
+              hasBlob: true,
+              modifiedAt: Date.now(),
+            }
+          : n
+      )
+    );
+    showToast(`Saved "${target.name}"`);
+  };
+
+  // Star toggle
+  const handleToggleStar = (nodeId: string) => {
+    setNodes((prev) =>
+      prev.map((n) => (n.id === nodeId ? { ...n, starred: !n.starred } : n))
+    );
+  };
+
+  // Compress to .zip
+  const handleCompress = async (ids: string[]) => {
+    if (ids.length === 0) return;
+    try {
+      const first = nodesById[ids[0]];
+      const parentId = first?.parentId || activeTargetFolderId;
+      const volumeId = nodesById[parentId]?.volumeId || 'internal';
+      const baseName =
+        ids.length === 1 && first ? first.name.replace(/\.[^.]+$/, '') : 'Archive';
+      const existingNames = new Set(
+        nodes.filter((n) => !n.trashed && n.parentId === parentId).map((n) => n.name)
+      );
+      const zipName = resolveUniqueName(`${baseName}.zip`, existingNames, false);
+
+      showToast(`Compressing ${ids.length} ${ids.length === 1 ? 'item' : 'items'}…`);
+      const { blob, size } = await createZipFromNodes(ids, nodes);
+      const id = createNodeId('zip');
+      await putBlob(id, blob);
+
+      const now = Date.now();
+      const newZip: FileNode = {
+        id,
+        name: zipName,
+        kind: 'file',
+        parentId,
+        volumeId,
+        size,
+        mimeType: 'application/zip',
+        category: 'archives',
+        createdAt: now,
+        modifiedAt: now,
+        hasBlob: true,
+      };
+      setNodes((prev) => [...prev, newZip]);
+      setSelectedIds(new Set([id]));
+      showToast(`Created "${zipName}"`);
+    } catch {
+      showToast('Failed to compress selected items');
+    }
+  };
+
+  // Extract .zip
+  const handleExtractZip = async (node: FileNode) => {
+    if (!node.hasBlob) {
+      showToast('Sample archive cannot be extracted. Upload or compress a real .zip file.');
+      return;
+    }
+    const blob = await getBlob(node.id);
+    if (!blob) return;
+    try {
+      const parentId = node.parentId || 'root-internal';
+      const folderName = node.name.replace(/\.zip$/i, '') || 'Extracted';
+      const siblings = new Set(
+        nodes.filter((n) => !n.trashed && n.parentId === parentId).map((n) => n.name)
+      );
+      const extractFolderName = resolveUniqueName(folderName, siblings, true);
+      const extractFolderId = createNodeId('dir');
+      const now = Date.now();
+
+      const { nodes: extractedNodes, blobs } = await extractZipBlob(
+        blob,
+        extractFolderId,
+        node.volumeId
+      );
+      for (const b of blobs) await putBlob(b.id, b.blob);
+
+      const wrapper: FileNode = {
+        id: extractFolderId,
+        name: extractFolderName,
+        kind: 'folder',
+        parentId,
+        volumeId: node.volumeId,
+        size: 0,
+        mimeType: 'inode/directory',
+        createdAt: now,
+        modifiedAt: now,
+      };
+      setNodes((prev) => [...prev, wrapper, ...extractedNodes]);
+      showToast(`Extracted to "${extractFolderName}"`);
+    } catch {
+      showToast('Could not extract this archive');
+    }
+  };
+
+  // Download file
+  const handleDownload = async (node: FileNode) => {
+    if (node.kind !== 'file') return;
+    if (node.hasBlob) {
+      const blob = await getBlob(node.id);
+      if (blob) {
+        triggerDownload(blob, node.name);
+        return;
+      }
+    }
+    if (typeof node.textContent === 'string') {
+      triggerDownload(
+        new Blob([node.textContent], { type: node.mimeType || 'text/plain' }),
+        node.name
+      );
+      return;
+    }
+    if (node.previewUrl) {
+      try {
+        const res = await fetch(node.previewUrl);
+        if (res.ok) {
+          const blob = await res.blob();
+          triggerDownload(blob, node.name);
+          return;
+        }
+      } catch {
+        // fall through
+      }
+    }
+    if (node.isSample && isPdfFile(node)) {
+      triggerDownload(generateSampleManualPdfBlob(), node.name);
+      showToast(`Downloaded "${node.name}"`);
+      return;
+    }
+    triggerDownload(
+      new Blob([`FS File Manager sample file: ${node.name}\n`], { type: 'text/plain' }),
+      node.name
+    );
+    showToast(`Downloaded "${node.name}"`);
+  };
+
+  // Move to Recycle Bin (soft delete)
+  const handleTrashNodes = (ids: string[]) => {
+    const safeIds = ids.filter((id) => nodesById[id]?.parentId !== null);
+    if (safeIds.length === 0) return;
+    const subtree = collectSubtreeIds(safeIds);
+    const now = Date.now();
+    setNodes((prev) =>
+      prev.map((n) => {
+        if (!subtree.has(n.id)) return n;
+        return {
+          ...n,
+          trashed: true,
+          trashedAt: now,
+          originalParentId: safeIds.includes(n.id) ? n.parentId : n.originalParentId ?? n.parentId,
+        };
+      })
+    );
+    setSelectedIds(new Set());
+    showToast(`Moved ${safeIds.length} ${safeIds.length === 1 ? 'item' : 'items'} to Recycle Bin`);
+  };
+
+  // Restore from Recycle Bin
+  const handleRestoreNodes = (ids: string[]) => {
+    const subtree = collectSubtreeIds(ids);
+    setNodes((prev) =>
+      prev.map((n) => {
+        if (!subtree.has(n.id)) return n;
+        const origParent = n.originalParentId || n.parentId;
+        const parentExists = prev.some((p) => p.id === origParent && !p.trashed);
+        return {
+          ...n,
+          trashed: false,
+          trashedAt: undefined,
+          parentId: ids.includes(n.id)
+            ? parentExists
+              ? origParent
+              : n.volumeId === 'sdcard'
+                ? 'root-sdcard'
+                : 'root-internal'
+            : n.parentId,
+        };
+      })
+    );
+    setSelectedIds(new Set());
+    showToast(`Restored ${ids.length} ${ids.length === 1 ? 'item' : 'items'}`);
+  };
+
+  // Permanent delete
+  const executePermanentDelete = async (ids: string[]) => {
+    const subtree = collectSubtreeIds(ids);
+    for (const id of subtree) {
+      if (nodesById[id]?.hasBlob) await deleteBlob(id);
+    }
+    setNodes((prev) => prev.filter((n) => !subtree.has(n.id)));
+    setSelectedIds(new Set());
+    showToast('Deleted permanently');
+  };
+
+  const requestPermanentDelete = (ids: string[]) => {
+    setConfirmModal({
+      open: true,
+      title: `Delete ${ids.length} ${ids.length === 1 ? 'item' : 'items'} permanently?`,
+      description: 'This action cannot be undone and will remove the files from storage.',
+      confirmLabel: 'Delete Permanently',
+      action: () => executePermanentDelete(ids),
+    });
+  };
+
+  const requestEmptyTrash = () => {
+    const trashedIds = nodes.filter((n) => n.trashed).map((n) => n.id);
+    if (trashedIds.length === 0) return;
+    setConfirmModal({
+      open: true,
+      title: 'Empty Recycle Bin?',
+      description: `All ${trashedIds.length} items in the Recycle Bin will be permanently deleted.`,
+      confirmLabel: 'Empty Bin',
+      action: () => executePermanentDelete(trashedIds),
+    });
+  };
+
+  // Open node (navigate folder or open preview)
+  const handleOpenNode = (node: FileNode, visibleFiles: FileNode[], pane: 'primary' | 'secondary' = 'primary') => {
+    if (node.kind === 'folder') {
+      navigateToFolder(node.id, pane);
+    } else {
+      setPreviewState({
+        nodeId: node.id,
+        galleryIds: visibleFiles.map((f) => f.id),
+      });
+    }
+  };
+
+  // Keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement;
+      const inInput =
+        target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.isContentEditable;
+      if (inInput || previewState || renameNode || createModal.open || pickerModal.open) return;
+
+      if (e.key === 'Escape') {
+        setSelectedIds(new Set());
+      } else if (e.key === 'F2' && selectedIds.size === 1) {
+        const id = Array.from(selectedIds)[0];
+        if (nodesById[id]) setRenameNode(nodesById[id]);
+      } else if (e.key === 'Delete' && selectedIds.size > 0) {
+        const ids = Array.from(selectedIds);
+        if (activeSection === 'trash') requestPermanentDelete(ids);
+        else handleTrashNodes(ids);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectedIds, previewState, renameNode, createModal.open, pickerModal.open, activeSection, nodesById]);
+
+  const cutIdSet = useMemo(
+    () => new Set(clipboard?.mode === 'cut' ? clipboard.nodeIds : []),
+    [clipboard]
+  );
+
+  const previewNode = previewState ? nodesById[previewState.nodeId] || null : null;
+  const previewGallery = previewState
+    ? previewState.galleryIds.map((id) => nodesById[id]).filter(Boolean)
+    : [];
+
+  const isExplorerView = activeSection !== 'home' && activeSection !== 'analyzer';
+
+  return (
+    <div className="h-screen w-screen overflow-hidden flex bg-[#F4F6F9] dark:bg-[#0E1117] text-slate-900 dark:text-slate-100">
+      {/* Hidden real file & folder pickers */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          if (e.target.files) handleImportFiles(e.target.files, uploadTargetRef.current);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={folderInputRef}
+        type="file"
+        multiple
+        webkitdirectory=""
+        className="hidden"
+        onChange={handleFolderInputChange}
+      />
+
+      {/* Left Sidebar */}
+      <Sidebar
+        activeSection={activeSection}
+        onSelectSection={handleSelectSection}
+        volumes={VOLUMES}
+        volumeUsedBytes={volumeUsedBytes}
+        counts={sidebarCounts}
+        theme={settings.theme}
+        onToggleTheme={() =>
+          setSettings((prev) => ({ ...prev, theme: prev.theme === 'dark' ? 'light' : 'dark' }))
+        }
+        onOpenLocalFolder={handleOpenLocalFolder}
+        onOpenPermissions={() => setPermissionOpen(true)}
+        permissionStatus={permissionStatus}
+        isOpenMobile={mobileMenuOpen}
+        onCloseMobile={() => setMobileMenuOpen(false)}
+      />
+
+      {/* Main Workspace */}
+      <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
+        {/* Iconic EX File Manager Blue Top App Bar */}
+        <header className="bg-[#1D6FD8] dark:bg-[#132238] text-white shrink-0 shadow-xs pt-safe">
+          <div className="h-14 px-3 sm:px-5 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <button
+                onClick={() => setMobileMenuOpen(true)}
+                aria-label="Open navigation menu"
+                className="lg:hidden p-2 -ml-1 rounded-full text-white/90 hover:bg-white/15 shrink-0"
+              >
+                <Menu className="w-5 h-5" />
+              </button>
+
+              {selectedIds.size > 0 ? (
+                <div className="flex items-center gap-2 min-w-0">
+                  <button
+                    onClick={() => setSelectedIds(new Set())}
+                    aria-label="Clear selection"
+                    className="p-1.5 rounded-full text-white/90 hover:bg-white/15 shrink-0"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                  <span className="font-display text-[17px] font-semibold tracking-tight whitespace-nowrap tabular-nums">
+                    {selectedIds.size} selected
+                  </span>
+                </div>
+              ) : (
+                <h1 className="font-display text-[17px] font-semibold tracking-tight whitespace-nowrap shrink-0 truncate">
+                  {activeSection === 'home'
+                    ? 'FS File Manager'
+                    : activeSection === 'analyzer'
+                      ? 'Storage Analyzer'
+                      : getSectionContext(activeSection, primaryFolderId, nodesById).title}
+                </h1>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2 min-w-0">
+              {/* Search bar */}
+              <div className="relative w-36 sm:w-56 md:w-64 min-w-0">
+                <Search className="w-4 h-4 text-white/75 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => {
+                    setSearchQuery(e.target.value);
+                    if (
+                      e.target.value.trim() &&
+                      (activeSection === 'home' || activeSection === 'analyzer')
+                    ) {
+                      setActiveSection('internal');
+                    }
+                  }}
+                  placeholder="Search files…"
+                  className="w-full h-8.5 pl-8 pr-7 rounded-lg bg-white/15 hover:bg-white/20 focus:bg-white text-[13px] text-white focus:text-slate-900 placeholder:text-white/70 focus:placeholder:text-slate-400 focus:outline-none transition-colors"
+                />
+                {searchQuery && (
+                  <button
+                    onClick={() => setSearchQuery('')}
+                    aria-label="Clear search"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-white/80 hover:text-white"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+
+              {isExplorerView && (
+                <>
+                  <button
+                    onClick={() =>
+                      setSettings((prev) => ({
+                        ...prev,
+                        viewMode: prev.viewMode === 'list' ? 'grid' : 'list',
+                      }))
+                    }
+                    title={settings.viewMode === 'list' ? 'Switch to grid view' : 'Switch to list view'}
+                    className="p-2 rounded-full text-white/90 hover:bg-white/15 shrink-0"
+                  >
+                    {settings.viewMode === 'list' ? (
+                      <LayoutGrid className="w-[18px] h-[18px]" />
+                    ) : (
+                      <List className="w-[18px] h-[18px]" />
+                    )}
+                  </button>
+
+                  <button
+                    onClick={handleToggleDualPane}
+                    title="Toggle dual-pane split view"
+                    className={`hidden md:flex p-2 rounded-full shrink-0 transition-colors ${
+                      settings.dualPane
+                        ? 'bg-white/25 text-white'
+                        : 'text-white/90 hover:bg-white/15'
+                    }`}
+                  >
+                    <Columns2 className="w-[18px] h-[18px]" />
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+
+          {/* Iconic EX File Manager Tab Strip */}
+          <div className="px-2 sm:px-4 flex items-center gap-1 overflow-x-auto explorer-scroll border-t border-white/10">
+            {(
+              [
+                { id: 'home', label: 'Home' },
+                { id: 'internal', label: 'Internal Storage' },
+                { id: 'sdcard', label: 'SD Card' },
+              ] as Array<{ id: NavSection; label: string }>
+            ).map((tab) => {
+              const isActive = activeSection === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  onClick={() => handleSelectSection(tab.id)}
+                  className={`relative px-3.5 py-2.5 text-[13px] font-medium whitespace-nowrap shrink-0 transition-colors ${
+                    isActive ? 'text-white' : 'text-white/70 hover:text-white'
+                  }`}
+                >
+                  <span>{tab.label}</span>
+                  {isActive && (
+                    <span className="absolute left-2 right-2 bottom-0 h-[3px] rounded-t-full bg-white" />
+                  )}
+                </button>
+              );
+            })}
+
+            {!['home', 'internal', 'sdcard'].includes(activeSection) && (
+              <div className="relative px-3.5 py-2.5 text-[13px] font-medium text-white whitespace-nowrap shrink-0 flex items-center gap-2">
+                <span>
+                  {activeSection === 'analyzer'
+                    ? 'Storage Analyzer'
+                    : getSectionContext(activeSection, primaryFolderId, nodesById).title}
+                </span>
+                <button
+                  onClick={() => handleSelectSection('home')}
+                  aria-label="Close tab"
+                  className="p-0.5 rounded-full hover:bg-white/20 text-white/80 hover:text-white"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+                <span className="absolute left-2 right-2 bottom-0 h-[3px] rounded-t-full bg-white" />
+              </div>
+            )}
+          </div>
+        </header>
+
+        {/* Main Viewport */}
+        <main className="flex-1 min-h-0 overflow-hidden relative flex flex-col">
+          {activeSection === 'home' ? (
+            <div className="flex-1 overflow-y-auto explorer-scroll">
+              <HomeDashboard
+                nodes={nodes}
+                nodesById={nodesById}
+                volumes={VOLUMES}
+                volumeStats={volumeStats}
+                categoryStats={categoryStats}
+                recentFiles={recentFiles}
+                onNavigateSection={handleSelectSection}
+                onOpenFolder={(fid) => navigateToFolder(fid, 'primary')}
+                onPreviewFile={(file) =>
+                  setPreviewState({
+                    nodeId: file.id,
+                    galleryIds: recentFiles.map((r) => r.id),
+                  })
+                }
+                onToggleStar={handleToggleStar}
+                onTriggerUpload={() => {
+                  uploadTargetRef.current = 'root-internal';
+                  fileInputRef.current?.click();
+                }}
+                onTriggerNewFolder={() =>
+                  setCreateModal({ open: true, mode: 'folder', parentId: 'root-internal' })
+                }
+                onOpenLocalFolder={handleOpenLocalFolder}
+              />
+            </div>
+          ) : activeSection === 'analyzer' ? (
+            <div className="flex-1 overflow-y-auto explorer-scroll">
+              <StorageAnalyzer
+                nodes={nodes}
+                nodesById={nodesById}
+                onPreviewFile={(file) =>
+                  setPreviewState({ nodeId: file.id, galleryIds: [file.id] })
+                }
+                onOpenFolder={(fid) => navigateToFolder(fid, 'primary')}
+                onTrashNodes={handleTrashNodes}
+              />
+            </div>
+          ) : (
+            <div
+              className={`flex-1 flex min-h-0 ${
+                settings.dualPane ? 'p-2.5 gap-2.5 flex-col md:flex-row' : 'flex-col'
+              }`}
+            >
+              <ExplorerPane
+                paneId="primary"
+                isActivePane={activePane === 'primary'}
+                onFocusPane={() => setActivePane('primary')}
+                context={getSectionContext(activeSection, primaryFolderId, nodesById)}
+                allNodes={nodes}
+                nodesById={nodesById}
+                viewMode={settings.viewMode}
+                sortKey={settings.sortKey}
+                sortDir={settings.sortDir}
+                showHidden={settings.showHidden}
+                selectedIds={selectedIds}
+                cutIds={cutIdSet}
+                canGoBack={primaryHistory.index > 0}
+                canGoForward={primaryHistory.index < primaryHistory.stack.length - 1}
+                onBack={() =>
+                  setPrimaryHistory((p) => ({ ...p, index: Math.max(0, p.index - 1) }))
+                }
+                onForward={() =>
+                  setPrimaryHistory((p) => ({
+                    ...p,
+                    index: Math.min(p.stack.length - 1, p.index + 1),
+                  }))
+                }
+                onNavigateFolder={(fid) => navigateToFolder(fid, 'primary')}
+                onSelectChange={setSelectedIds}
+                onOpenNode={(n, vf) => handleOpenNode(n, vf, 'primary')}
+                onToggleStar={handleToggleStar}
+                onCopy={(ids) => {
+                  setClipboard({ mode: 'copy', nodeIds: ids });
+                  showToast(`Copied ${ids.length} item(s)`);
+                }}
+                onCut={(ids) => {
+                  setClipboard({ mode: 'cut', nodeIds: ids });
+                  showToast(`Cut ${ids.length} item(s)`);
+                }}
+                onMoveTo={(ids) => setPickerModal({ open: true, mode: 'move', ids })}
+                onCopyTo={(ids) => setPickerModal({ open: true, mode: 'copy', ids })}
+                onRename={(node) => setRenameNode(node)}
+                onCompress={handleCompress}
+                onExtract={handleExtractZip}
+                onDownload={handleDownload}
+                onProperties={(node) => setPropertiesNodeId(node.id)}
+                onTrash={handleTrashNodes}
+                onRestore={handleRestoreNodes}
+                onDeletePermanent={requestPermanentDelete}
+                onEmptyTrash={requestEmptyTrash}
+                onMoveDrop={moveNodesToFolder}
+                onExternalFilesDrop={handleImportFiles}
+                onTriggerUpload={(tid) => {
+                  uploadTargetRef.current = tid;
+                  fileInputRef.current?.click();
+                }}
+                onTriggerNewFolder={(tid) =>
+                  setCreateModal({ open: true, mode: 'folder', parentId: tid })
+                }
+                onSortChange={handleSortChange}
+                searchQuery={searchQuery}
+                onSearchChange={setSearchQuery}
+                compact={settings.dualPane}
+              />
+
+              {settings.dualPane && (
+                <ExplorerPane
+                  paneId="secondary"
+                  isActivePane={activePane === 'secondary'}
+                  onFocusPane={() => setActivePane('secondary')}
+                  context={{
+                    mode: 'folder',
+                    folderId: secondaryFolderId,
+                    title: nodesById[secondaryFolderId]?.name || 'SD Card',
+                  }}
+                  allNodes={nodes}
+                  nodesById={nodesById}
+                  viewMode={settings.viewMode}
+                  sortKey={settings.sortKey}
+                  sortDir={settings.sortDir}
+                  showHidden={settings.showHidden}
+                  selectedIds={selectedIds}
+                  cutIds={cutIdSet}
+                  canGoBack={secondaryHistory.index > 0}
+                  canGoForward={secondaryHistory.index < secondaryHistory.stack.length - 1}
+                  onBack={() =>
+                    setSecondaryHistory((p) => ({ ...p, index: Math.max(0, p.index - 1) }))
+                  }
+                  onForward={() =>
+                    setSecondaryHistory((p) => ({
+                      ...p,
+                      index: Math.min(p.stack.length - 1, p.index + 1),
+                    }))
+                  }
+                  onNavigateFolder={(fid) => navigateToFolder(fid, 'secondary')}
+                  onSelectChange={setSelectedIds}
+                  onOpenNode={(n, vf) => handleOpenNode(n, vf, 'secondary')}
+                  onToggleStar={handleToggleStar}
+                  onCopy={(ids) => {
+                    setClipboard({ mode: 'copy', nodeIds: ids });
+                    showToast(`Copied ${ids.length} item(s)`);
+                  }}
+                  onCut={(ids) => {
+                    setClipboard({ mode: 'cut', nodeIds: ids });
+                    showToast(`Cut ${ids.length} item(s)`);
+                  }}
+                  onMoveTo={(ids) => setPickerModal({ open: true, mode: 'move', ids })}
+                  onCopyTo={(ids) => setPickerModal({ open: true, mode: 'copy', ids })}
+                  onRename={(node) => setRenameNode(node)}
+                  onCompress={handleCompress}
+                  onExtract={handleExtractZip}
+                  onDownload={handleDownload}
+                  onProperties={(node) => setPropertiesNodeId(node.id)}
+                  onTrash={handleTrashNodes}
+                  onRestore={handleRestoreNodes}
+                  onDeletePermanent={requestPermanentDelete}
+                  onEmptyTrash={requestEmptyTrash}
+                  onMoveDrop={moveNodesToFolder}
+                  onExternalFilesDrop={handleImportFiles}
+                  onTriggerUpload={(tid) => {
+                    uploadTargetRef.current = tid;
+                    fileInputRef.current?.click();
+                  }}
+                  onTriggerNewFolder={(tid) =>
+                    setCreateModal({ open: true, mode: 'folder', parentId: tid })
+                  }
+                  onSortChange={handleSortChange}
+                  searchQuery=""
+                  compact
+                  onClosePane={() => setSettings((prev) => ({ ...prev, dualPane: false }))}
+                />
+              )}
+            </div>
+          )}
+
+          {/* Classic EX File Manager Bottom Action Dock (contextual: Paste / Multi-Select / Quick Tools) */}
+          {(clipboard || isExplorerView) && (
+            <footer className="min-h-[58px] pb-safe bg-white dark:bg-[#161B22] border-t border-slate-200 dark:border-slate-800 px-2 sm:px-4 pt-1.5 pb-[calc(6px+var(--safe-bottom))] flex items-center justify-around sm:justify-center sm:gap-2 shrink-0 select-none">
+                {clipboard ? (
+                  <>
+                    <div className="hidden sm:flex items-center gap-2 mr-3 text-[13px] text-slate-600 dark:text-slate-300 min-w-0">
+                      <span className="font-medium whitespace-nowrap">
+                        {clipboard.mode === 'cut' ? 'Cut' : 'Copy'} {clipboard.nodeIds.length}{' '}
+                        {clipboard.nodeIds.length === 1 ? 'item' : 'items'}
+                      </span>
+                      <span className="text-slate-400 font-mono text-[12px] truncate max-w-[180px]">
+                        → {nodesById[activeTargetFolderId]?.name || 'Internal Storage'}
+                      </span>
+                    </div>
+                    <button
+                      onClick={handlePaste}
+                      className="flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-2 px-5 py-1.5 rounded-lg bg-[#1D6FD8] text-white hover:bg-blue-700 text-[12.5px] font-semibold transition-colors"
+                    >
+                      <ClipboardPaste className="w-[18px] h-[18px]" />
+                      <span>Paste</span>
+                    </button>
+                    <button
+                      onClick={() => setClipboard(null)}
+                      className="flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-2 px-4 py-1.5 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 text-[12.5px] font-medium transition-colors"
+                    >
+                      <X className="w-[18px] h-[18px]" />
+                      <span>Cancel</span>
+                    </button>
+                  </>
+                ) : selectedIds.size > 0 ? (
+                  activeSection === 'trash' ? (
+                    <>
+                      <button
+                        onClick={() => handleRestoreNodes(Array.from(selectedIds))}
+                        className="flex flex-col items-center justify-center gap-0.5 px-4 sm:px-6 py-1 rounded-lg text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-500/10 text-[11px] font-medium"
+                      >
+                        <RotateCcw className="w-[19px] h-[19px]" />
+                        <span>Restore</span>
+                      </button>
+                      <button
+                        onClick={() => requestPermanentDelete(Array.from(selectedIds))}
+                        className="flex flex-col items-center justify-center gap-0.5 px-4 sm:px-6 py-1 rounded-lg text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10 text-[11px] font-medium"
+                      >
+                        <Trash2 className="w-[19px] h-[19px]" />
+                        <span>Delete</span>
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        onClick={() => {
+                          setClipboard({ mode: 'copy', nodeIds: Array.from(selectedIds) });
+                          showToast(`Copied ${selectedIds.size} item(s)`);
+                        }}
+                        className="flex flex-col items-center justify-center gap-0.5 px-3 sm:px-5 py-1 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium"
+                      >
+                        <ClipboardCopy className="w-[19px] h-[19px]" />
+                        <span>Copy</span>
+                      </button>
+                      <button
+                        onClick={() => {
+                          setClipboard({ mode: 'cut', nodeIds: Array.from(selectedIds) });
+                          showToast(`Cut ${selectedIds.size} item(s)`);
+                        }}
+                        className="flex flex-col items-center justify-center gap-0.5 px-3 sm:px-5 py-1 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium"
+                      >
+                        <Scissors className="w-[19px] h-[19px]" />
+                        <span>Cut</span>
+                      </button>
+                      <button
+                        onClick={() =>
+                          setPickerModal({ open: true, mode: 'move', ids: Array.from(selectedIds) })
+                        }
+                        className="flex flex-col items-center justify-center gap-0.5 px-3 sm:px-5 py-1 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium"
+                      >
+                        <FolderInput className="w-[19px] h-[19px]" />
+                        <span>Move</span>
+                      </button>
+                      {selectedIds.size === 1 && (
+                        <button
+                          onClick={() => {
+                            const id = Array.from(selectedIds)[0];
+                            if (nodesById[id]) setRenameNode(nodesById[id]);
+                          }}
+                          className="flex flex-col items-center justify-center gap-0.5 px-3 sm:px-5 py-1 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium"
+                        >
+                          <Edit3 className="w-[19px] h-[19px]" />
+                          <span>Rename</span>
+                        </button>
+                      )}
+                      <button
+                        onClick={() => handleCompress(Array.from(selectedIds))}
+                        className="flex flex-col items-center justify-center gap-0.5 px-3 sm:px-5 py-1 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium"
+                      >
+                        <Archive className="w-[19px] h-[19px]" />
+                        <span>Zip</span>
+                      </button>
+                      <button
+                        onClick={() => handleTrashNodes(Array.from(selectedIds))}
+                        className="flex flex-col items-center justify-center gap-0.5 px-3 sm:px-5 py-1 rounded-lg text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10 text-[11px] font-medium"
+                      >
+                        <Trash2 className="w-[19px] h-[19px]" />
+                        <span>Delete</span>
+                      </button>
+                    </>
+                  )
+                ) : (
+                  <>
+                    <button
+                      onClick={() =>
+                        setCreateModal({ open: true, mode: 'folder', parentId: activeTargetFolderId })
+                      }
+                      className="flex flex-col items-center justify-center gap-0.5 px-3 sm:px-5 py-1 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium"
+                    >
+                      <FolderPlus className="w-[19px] h-[19px] text-amber-500" />
+                      <span>New</span>
+                    </button>
+                    <button
+                      onClick={() => {
+                        uploadTargetRef.current = activeTargetFolderId;
+                        fileInputRef.current?.click();
+                      }}
+                      className="flex flex-col items-center justify-center gap-0.5 px-3 sm:px-5 py-1 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium"
+                    >
+                      <Upload className="w-[19px] h-[19px] text-[#1D6FD8] dark:text-blue-400" />
+                      <span>Upload</span>
+                    </button>
+                    <button
+                      onClick={() => {
+                        const order: SortKey[] = ['name', 'size', 'modifiedAt', 'type'];
+                        const next = order[(order.indexOf(settings.sortKey) + 1) % order.length];
+                        setSettings((prev) => ({ ...prev, sortKey: next, sortDir: 'asc' }));
+                        showToast(
+                          `Sorted by ${
+                            next === 'modifiedAt' ? 'Date' : next.charAt(0).toUpperCase() + next.slice(1)
+                          }`
+                        );
+                      }}
+                      className="flex flex-col items-center justify-center gap-0.5 px-3 sm:px-5 py-1 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium"
+                    >
+                      <ArrowUpDown className="w-[19px] h-[19px]" />
+                      <span>
+                        Sort:{' '}
+                        {settings.sortKey === 'modifiedAt'
+                          ? 'Date'
+                          : settings.sortKey.charAt(0).toUpperCase() + settings.sortKey.slice(1)}
+                      </span>
+                    </button>
+                    <button
+                      onClick={() =>
+                        setSettings((prev) => ({
+                          ...prev,
+                          viewMode: prev.viewMode === 'list' ? 'grid' : 'list',
+                        }))
+                      }
+                      className="flex flex-col items-center justify-center gap-0.5 px-3 sm:px-5 py-1 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium"
+                    >
+                      {settings.viewMode === 'list' ? (
+                        <LayoutGrid className="w-[19px] h-[19px]" />
+                      ) : (
+                        <List className="w-[19px] h-[19px]" />
+                      )}
+                      <span>{settings.viewMode === 'list' ? 'Grid' : 'List'}</span>
+                    </button>
+                    <button
+                      onClick={() =>
+                        setSettings((prev) => ({ ...prev, showHidden: !prev.showHidden }))
+                      }
+                      className={`flex flex-col items-center justify-center gap-0.5 px-3 sm:px-5 py-1 rounded-lg text-[11px] font-medium ${
+                        settings.showHidden
+                          ? 'text-[#1D6FD8] dark:text-blue-400 bg-blue-50 dark:bg-blue-500/15'
+                          : 'text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      {settings.showHidden ? (
+                        <Eye className="w-[19px] h-[19px]" />
+                      ) : (
+                        <EyeOff className="w-[19px] h-[19px]" />
+                      )}
+                      <span>Hidden</span>
+                    </button>
+                    <button
+                      onClick={handleToggleDualPane}
+                      className={`hidden md:flex flex-col items-center justify-center gap-0.5 px-3 sm:px-5 py-1 rounded-lg text-[11px] font-medium ${
+                        settings.dualPane
+                          ? 'text-[#1D6FD8] dark:text-blue-400 bg-blue-50 dark:bg-blue-500/15'
+                          : 'text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      <Columns2 className="w-[19px] h-[19px]" />
+                      <span>Split</span>
+                    </button>
+                  </>
+                )}
+              </footer>
+            )}
+
+          {/* Subtle Toast positioned above bottom dock */}
+          {toast && (
+            <div
+              key={toast.id}
+              role="status"
+              className="fixed bottom-[calc(72px+var(--safe-bottom))] left-1/2 -translate-x-1/2 z-40 px-4 py-2 rounded-full bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-[13px] font-medium shadow-lg whitespace-nowrap"
+            >
+              {toast.text}
+            </div>
+          )}
+        </main>
+      </div>
+
+      {/* Preview / Editor Modal */}
+      <PreviewModal
+        node={previewNode}
+        galleryNodes={previewGallery}
+        onClose={() => setPreviewState(null)}
+        onSelectNode={(n) =>
+          setPreviewState((prev) => (prev ? { ...prev, nodeId: n.id } : null))
+        }
+        onSaveText={handleSaveText}
+        onDownload={handleDownload}
+        onExtractZip={handleExtractZip}
+        onOpenProperties={(n) => setPropertiesNodeId(n.id)}
+      />
+
+      {/* Create Folder / File Modal */}
+      <CreateModal
+        open={createModal.open}
+        initialMode={createModal.mode}
+        parentPath={buildNodePath(createModal.parentId, nodesById)}
+        onClose={() => setCreateModal((prev) => ({ ...prev, open: false }))}
+        onCreate={handleCreateNode}
+      />
+
+      {/* Rename Modal */}
+      <RenameModal
+        node={renameNode}
+        onClose={() => setRenameNode(null)}
+        onRename={handleRenameNode}
+      />
+
+      {/* Move / Copy Folder Tree Picker */}
+      <FolderPickerModal
+        open={pickerModal.open}
+        mode={pickerModal.mode}
+        itemCount={pickerModal.ids.length}
+        allNodes={nodes}
+        excludedIds={pickerModal.mode === 'move' ? collectSubtreeIds(pickerModal.ids) : new Set()}
+        onClose={() => setPickerModal((prev) => ({ ...prev, open: false }))}
+        onConfirm={(targetId) => {
+          if (pickerModal.mode === 'move') moveNodesToFolder(pickerModal.ids, targetId);
+          else copyNodesToFolder(pickerModal.ids, targetId);
+        }}
+      />
+
+      {/* Properties Drawer */}
+      <PropertiesDrawer
+        node={propertiesNodeId ? nodesById[propertiesNodeId] || null : null}
+        allNodes={nodes}
+        nodesById={nodesById}
+        onClose={() => setPropertiesNodeId(null)}
+      />
+
+      {/* Confirm Delete Modal */}
+      <ConfirmModal
+        open={confirmModal.open}
+        title={confirmModal.title}
+        description={confirmModal.description}
+        confirmLabel={confirmModal.confirmLabel}
+        onClose={() => setConfirmModal((prev) => ({ ...prev, open: false }))}
+        onConfirm={confirmModal.action}
+      />
+
+      {/* Storage Access Permission Modal */}
+      <PermissionModal
+        open={permissionOpen}
+        status={permissionStatus}
+        isNativeAndroid={isNativeAndroid}
+        onAllow={() => {
+          const bridge = window.FSNativeBridge;
+          if (isNativeAndroid && bridge) {
+            if (bridge.openAllFilesAccessSettings) {
+              bridge.openAllFilesAccessSettings();
+            } else {
+              bridge.requestStoragePermission?.();
+            }
+            setPermissionOpen(false);
+            showToast('Grant storage access in Android settings');
+            return;
+          }
+          setPermissionStatus('granted');
+          setPermissionOpen(false);
+          try {
+            localStorage.setItem(PERMISSION_STORAGE_KEY, 'granted');
+          } catch {
+            // ignore
+          }
+          showToast('Storage access enabled');
+        }}
+        onOpenFolderAccess={() => {
+          setPermissionStatus('granted');
+          setPermissionOpen(false);
+          try {
+            localStorage.setItem(PERMISSION_STORAGE_KEY, 'granted');
+          } catch {
+            // ignore
+          }
+          handleOpenLocalFolder();
+        }}
+        onDeny={() => {
+          setPermissionStatus('denied');
+          setPermissionOpen(false);
+          try {
+            localStorage.setItem(PERMISSION_STORAGE_KEY, 'denied');
+          } catch {
+            // ignore
+          }
+        }}
+        onClose={() => setPermissionOpen(false)}
+      />
+    </div>
+  );
+}
