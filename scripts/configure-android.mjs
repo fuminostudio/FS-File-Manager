@@ -23,6 +23,21 @@ if (fs.existsSync(appGradlePath)) {
   console.warn('android/app/build.gradle not found yet.');
 }
 
+// 1b. Prepend Google's Maven Central mirror in android/build.gradle to avoid HTTP 429 rate limits
+const rootGradlePath = path.join(root, 'android', 'build.gradle');
+if (fs.existsSync(rootGradlePath)) {
+  let rootGradle = fs.readFileSync(rootGradlePath, 'utf8');
+  const mirrorSnippet = `maven { url "https://maven-central.storage-download.googleapis.com/maven2/" }`;
+  if (!rootGradle.includes('maven-central.storage-download.googleapis.com')) {
+    rootGradle = rootGradle.replace(
+      /mavenCentral\(\)/g,
+      `${mirrorSnippet}\n        mavenCentral()`
+    );
+    fs.writeFileSync(rootGradlePath, rootGradle, 'utf8');
+    console.log('Added Google Maven Central mirror to android/build.gradle');
+  }
+}
+
 // 2. Patch android/app/src/main/res/values/strings.xml (app_name, title_activity_main, package_name)
 const stringsPath = path.join(root, 'android', 'app', 'src', 'main', 'res', 'values', 'strings.xml');
 if (fs.existsSync(stringsPath)) {
