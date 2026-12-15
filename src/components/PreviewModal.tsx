@@ -12,6 +12,8 @@ import {
   Folder,
   FolderOpen,
   Info,
+  Maximize2,
+  Minimize2,
   Package,
   RefreshCw,
   RotateCw,
@@ -38,12 +40,14 @@ import {
 import { inspectZipBlob, ZipEntryInfo } from '../utils/zipUtils';
 import { generateSampleManualPdfBlob } from '../utils/sampleContent';
 import {
+  getNativeApkIconUrl,
   installNativeApk,
   installNativeApkFromZip,
   listNativeZipEntries,
   openNativeFileExternally,
   readNativeFileBlob,
   readNativeTextFile,
+  setNativeImmersiveFullscreen,
 } from '../utils/nativeFs';
 import { useNodePreviewUrl } from './FileIcon';
 import { CodeEditor } from './readers/CodeEditor';
@@ -62,6 +66,7 @@ interface PreviewModalProps {
   onExtractZip: (node: FileNode) => void;
   onOpenProperties: (node: FileNode) => void;
   onNotify?: (msg: string) => void;
+  backRef?: React.MutableRefObject<(() => boolean) | null>;
 }
 
 type ViewerMode = 'editor' | 'preview' | 'table' | 'hex' | 'details';
@@ -76,12 +81,15 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
   onExtractZip,
   onOpenProperties,
   onNotify,
+  backRef,
 }) => {
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState(false);
   const [rotation, setRotation] = useState(0);
   const [htmlReloadKey, setHtmlReloadKey] = useState(0);
+  const [htmlFullscreen, setHtmlFullscreen] = useState(false);
+  const [apkIconFailed, setApkIconFailed] = useState(false);
   const [textDraft, setTextDraft] = useState('');
   const [textDirty, setTextDirty] = useState(false);
   const [textLoading, setTextLoading] = useState(false);
@@ -123,6 +131,9 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
     setIsDragging(false);
     setRotation(0);
     setHtmlReloadKey(0);
+    setHtmlFullscreen(false);
+    setNativeImmersiveFullscreen(false);
+    setApkIconFailed(false);
     setTextDirty(false);
     setActiveBlob(null);
     setZipEntries(null);
@@ -224,11 +235,72 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
     }
   }, [node?.id]);
 
+  const exitHtmlFullscreen = () => {
+    setHtmlFullscreen(false);
+    setNativeImmersiveFullscreen(false);
+    if (document.fullscreenElement) {
+      document.exitFullscreen?.().catch(() => {});
+    }
+  };
+
+  const enterHtmlFullscreen = () => {
+    setHtmlFullscreen(true);
+    setNativeImmersiveFullscreen(true);
+    document.documentElement.requestFullscreen?.().catch(() => {});
+  };
+
+  // Sync browser fullscreenchange and always restore status bar on unmount
+  useEffect(() => {
+    const onFsChange = () => {
+      if (!document.fullscreenElement && htmlFullscreen) {
+        setHtmlFullscreen(false);
+        setNativeImmersiveFullscreen(false);
+      }
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+    };
+  }, [htmlFullscreen]);
+
+  useEffect(() => {
+    return () => {
+      setNativeImmersiveFullscreen(false);
+      if (document.fullscreenElement) {
+        document.exitFullscreen?.().catch(() => {});
+      }
+    };
+  }, []);
+
+  // Expose native Android back interception (exit fullscreen first)
+  useEffect(() => {
+    if (!backRef) return;
+    if (!node) {
+      backRef.current = null;
+      return;
+    }
+    backRef.current = () => {
+      if (htmlFullscreen) {
+        exitHtmlFullscreen();
+        return true;
+      }
+      setNativeImmersiveFullscreen(false);
+      onClose();
+      return true;
+    };
+    return () => {
+      backRef.current = null;
+    };
+  }, [backRef, node, htmlFullscreen, onClose]);
+
   // Keyboard shortcuts
   useEffect(() => {
     if (!node) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') {
+        if (htmlFullscreen) exitHtmlFullscreen();
+        else onClose();
+      }
       if (e.key === 'ArrowLeft' && hasPrev && !editable) {
         onSelectNode(galleryNodes[currentIdx - 1]);
       }
@@ -238,9 +310,11 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [node, hasPrev, hasNext, currentIdx, galleryNodes, onClose, onSelectNode, editable]);
+  }, [node, hasPrev, hasNext, currentIdx, galleryNodes, onClose, onSelectNode, editable, htmlFullscreen]);
 
   if (!node) return null;
+
+  const apkIconUrl = isApk && node.nativePath ? getNativeApkIconUrl(node.nativePath) : null;
 
   const canShowHexFallback = !isPdf && !isDocx && !isSheet && !editable && !isRasterImage && !isZip && !isApk && category !== 'audio' && category !== 'videos';
 
@@ -258,7 +332,8 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
       aria-label={`Preview ${node.name}`}
     >
       <div className="w-full h-full flex flex-col overflow-hidden">
-        {/* Top Full-Screen Bar */}
+        {/* Top Full-Screen Bar (hidden during HTML immersive fullscreen) */}
+        {!(isHtml && viewMode === 'preview' && htmlFullscreen) && (
         <div className="pt-safe bg-white dark:bg-[#161B22] border-b border-slate-200 dark:border-slate-800 shrink-0">
           <div className="h-14 px-3 sm:px-4 flex items-center justify-between gap-2">
           <div className="min-w-0">
@@ -355,13 +430,22 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
             )}
 
             {isHtml && viewMode === 'preview' && (
-              <button
-                onClick={() => setHtmlReloadKey((k) => k + 1)}
-                title="Reload HTML preview"
-                className="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
-              >
-                <RefreshCw className="w-4 h-4" />
-              </button>
+              <>
+                <button
+                  onClick={() => setHtmlReloadKey((k) => k + 1)}
+                  title="Reload HTML preview"
+                  className="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <RefreshCw className="w-4 h-4" />
+                </button>
+                <button
+                  onClick={enterHtmlFullscreen}
+                  title="Fullscreen (hide status bar)"
+                  className="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <Maximize2 className="w-4 h-4" />
+                </button>
+              </>
             )}
 
             {isRasterImage && (
@@ -453,6 +537,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
           </div>
           </div>
         </div>
+        )}
 
         {/* Viewer Body */}
         <div className="flex-1 min-h-0 overflow-auto explorer-scroll relative bg-slate-50 dark:bg-[#0E1117] pb-safe">
@@ -673,7 +758,13 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
 
           {/* 7. HTML Sandboxed Interactive Live Preview (no allow-same-origin keeps parent bridge isolated) */}
           {isHtml && viewMode === 'preview' && (
-            <div className="w-full h-full min-h-[460px] flex flex-col bg-white dark:bg-[#0E1117]">
+            <div
+              className={
+                htmlFullscreen
+                  ? 'fixed inset-0 z-[60] flex flex-col bg-white'
+                  : 'w-full h-full min-h-[460px] flex flex-col bg-white dark:bg-[#0E1117]'
+              }
+            >
               {textLoading ? (
                 <div className="flex-1 flex items-center justify-center text-sm text-slate-500 dark:text-slate-400">
                   Loading HTML file…
@@ -684,8 +775,19 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
                   title={`Preview ${node.name}`}
                   sandbox="allow-scripts allow-forms allow-modals allow-downloads allow-pointer-lock"
                   srcDoc={textDraft}
-                  className="w-full flex-1 min-h-[460px] border-0 bg-white"
+                  className="w-full h-full flex-1 min-h-[460px] border-0 bg-white"
                 />
+              )}
+              {htmlFullscreen && (
+                <button
+                  type="button"
+                  onClick={exitHtmlFullscreen}
+                  title="Exit fullscreen"
+                  aria-label="Exit fullscreen"
+                  className="fixed top-3 right-3 z-[65] p-2.5 rounded-full bg-black/55 text-white opacity-40 hover:opacity-100 transition-opacity shadow-lg"
+                >
+                  <Minimize2 className="w-4 h-4" />
+                </button>
               )}
             </div>
           )}
@@ -908,8 +1010,17 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
               <div className="p-6 max-w-xl mx-auto">
                 <div className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
                   <div className="flex items-center gap-4">
-                    <div className="w-14 h-14 rounded-2xl bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
-                      <Package className="w-7 h-7" />
+                    <div className="w-14 h-14 rounded-2xl bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0 overflow-hidden">
+                      {apkIconUrl && !apkIconFailed ? (
+                        <img
+                          src={apkIconUrl}
+                          alt={node.name}
+                          onError={() => setApkIconFailed(true)}
+                          className="w-full h-full object-contain"
+                        />
+                      ) : (
+                        <Package className="w-7 h-7" />
+                      )}
                     </div>
                     <div className="min-w-0 flex-1">
                       <h3 className="font-display text-lg font-semibold text-slate-900 dark:text-white truncate">

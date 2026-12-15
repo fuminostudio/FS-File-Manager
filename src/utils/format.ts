@@ -16,6 +16,29 @@ export function getExtension(name: string): string {
   return name.slice(dot + 1).toLowerCase();
 }
 
+export const KNOWN_ZIP_EXTENSIONS = new Set([
+  'zip', 'zipx', 'jar', 'war', 'ear', 'aar', 'whl',
+  'mcpack', 'mcaddon', 'mcworld', 'mctemplate',
+  'cbz', 'epub', 'kmz', 'crx', 'xpi', 'ipa', 'pk3', 'pk4',
+  'xapk', 'apkm', 'apks', 'theme', 'sketch', 'fig',
+  'docx', 'xlsx', 'pptx', 'odt', 'ods', 'odp',
+]);
+
+export const BROWSABLE_ZIP_EXTENSIONS = new Set([
+  'zip', 'zipx', 'jar', 'war', 'ear', 'aar', 'whl',
+  'mcpack', 'mcaddon', 'mcworld', 'mctemplate',
+  'cbz', 'epub', 'kmz', 'crx', 'xpi', 'ipa', 'pk3', 'pk4',
+  'xapk', 'apkm', 'apks', 'theme',
+]);
+
+export function isKnownZipExtension(name: string): boolean {
+  return KNOWN_ZIP_EXTENSIONS.has(getExtension(name));
+}
+
+export function isAutoBrowsableZipExtension(name: string): boolean {
+  return BROWSABLE_ZIP_EXTENSIONS.has(getExtension(name));
+}
+
 export function isHiddenFile(name: string): boolean {
   return name.startsWith('.');
 }

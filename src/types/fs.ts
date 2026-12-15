@@ -56,6 +56,8 @@ export interface FileNode {
   /** Child counts reported directly by Android filesystem so unopened folders show real counts */
   itemCount?: number;
   visibleItemCount?: number;
+  /** True when file header matches PK zip format (even with custom extension) */
+  isZipLike?: boolean;
 }
 
 export type NavSection =
@@ -93,6 +95,13 @@ export interface FolderSortPref {
   itemSize?: ItemSize;
 }
 
+export interface PinnedFolder {
+  id: string;
+  name: string;
+  nativePath?: string;
+  volumeId: StorageVolumeId;
+}
+
 export interface AppSettings {
   theme: 'light' | 'dark';
   viewMode: ViewMode;
@@ -100,6 +109,7 @@ export interface AppSettings {
   sortKey: SortKey;
   sortDir: SortDir;
   folderSorts?: Record<string, FolderSortPref>;
+  pinnedFolders?: PinnedFolder[];
   showHidden: boolean;
   dualPane: boolean;
 }

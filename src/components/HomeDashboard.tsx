@@ -7,6 +7,7 @@ import {
   Clock,
   Code2,
   Download,
+  FileCode2,
   Files,
   FileText,
   Film,
@@ -261,7 +262,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
             All tools
           </button>
         </div>
-        <div className="grid grid-cols-4 gap-y-4 gap-x-2">
+        <div className="grid grid-cols-3 gap-y-4 gap-x-2">
           <button
             onClick={() => onNavigateSection('apps')}
             className="flex flex-col items-center gap-1.5 py-2.5 px-1 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors text-slate-700 dark:text-slate-200"
@@ -323,6 +324,15 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
             <PieChart className="w-5 h-5 text-blue-600 dark:text-blue-400" />
             <span className="text-[11.5px] sm:text-[12.5px] font-medium leading-tight text-center">
               Analyze
+            </span>
+          </button>
+          <button
+            onClick={() => onOpenTool('html2apk')}
+            className="flex flex-col items-center gap-1.5 py-2.5 px-1 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors text-slate-700 dark:text-slate-200"
+          >
+            <FileCode2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400" />
+            <span className="text-[11.5px] sm:text-[12.5px] font-medium leading-tight text-center">
+              HTML → APK
             </span>
           </button>
           <button

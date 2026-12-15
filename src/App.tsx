@@ -7,10 +7,14 @@ import {
   Edit3,
   FolderInput,
   FolderPlus,
+  Info,
   Menu,
+  Pin,
+  PinOff,
   RotateCcw,
   Scissors,
   Search,
+  Share2,
   ShieldAlert,
   SlidersHorizontal,
   Trash2,
@@ -23,6 +27,7 @@ import {
   FileNode,
   ItemSize,
   NavSection,
+  PinnedFolder,
   SortDir,
   SortKey,
   StorageVolumeId,
@@ -45,6 +50,7 @@ import {
   detectCategory,
   getExtension,
   inferMimeType,
+  isAutoBrowsableZipExtension,
   isPdfFile,
   resolveUniqueName,
   triggerDownload,
@@ -59,6 +65,8 @@ import { PreviewModal } from './components/PreviewModal';
 import { ViewOptionsModal } from './components/ViewOptionsModal';
 import { AppsViewer } from './components/AppsViewer';
 import { ToolId, ToolsHub } from './components/ToolsHub';
+import { ZipBrowserModal } from './components/ZipBrowserModal';
+import { FolderAnalyzerModal } from './components/FolderAnalyzerModal';
 import {
   ConfirmModal,
   CreateModal,
@@ -79,6 +87,7 @@ import {
   installNativeApk,
   isNativeAndroidEnv,
   isNativeFsAvailable,
+  isNativeZipArchive,
   listNativeDirectory,
   listNativeRecycleBin,
   moveNativeItem,
@@ -91,6 +100,8 @@ import {
   renameNativeItem,
   restoreNativeRecycleBinItem,
   scanNativeCategory,
+  setNativeImmersiveFullscreen,
+  shareNativeFiles,
   writeNativeFileBlob,
   writeNativeTextFile,
 } from './utils/nativeFs';
@@ -252,6 +263,11 @@ export default function App() {
   const [activeToolId, setActiveToolId] = useState<ToolId>('image');
   const [loadedFolderIds, setLoadedFolderIds] = useState<Set<string>>(() => new Set());
   const [splashPhase, setSplashPhase] = useState<'visible' | 'fading' | 'done'>('visible');
+  const [searchExpanded, setSearchExpanded] = useState(false);
+  const [zipBrowserNode, setZipBrowserNode] = useState<FileNode | null>(null);
+  const [folderAnalyzerOpen, setFolderAnalyzerOpen] = useState(false);
+  const zipBackRef = useRef<(() => boolean) | null>(null);
+  const previewBackRef = useRef<(() => boolean) | null>(null);
 
   // Hidden folder picker input (used by Sidebar "Open Local Folder")
   const folderInputRef = useRef<HTMLInputElement>(null);
@@ -1341,6 +1357,162 @@ export default function App() {
     );
   };
 
+  // Pin / Unpin folder helpers
+  const pinnedFolders = useMemo<PinnedFolder[]>(
+    () => settings.pinnedFolders || [],
+    [settings.pinnedFolders]
+  );
+
+  const pinnedFolderIds = useMemo(
+    () => new Set(pinnedFolders.map((p) => p.id)),
+    [pinnedFolders]
+  );
+
+  const handleTogglePinFolder = (node: FileNode) => {
+    if (node.kind !== 'folder') return;
+    setSettings((prev) => {
+      const current = prev.pinnedFolders || [];
+      const exists = current.some((p) => p.id === node.id);
+      if (exists) {
+        showToast(`Unpinned "${node.name}"`);
+        return { ...prev, pinnedFolders: current.filter((p) => p.id !== node.id) };
+      }
+      showToast(`Pinned "${node.name}" to sidebar`);
+      return {
+        ...prev,
+        pinnedFolders: [
+          ...current,
+          {
+            id: node.id,
+            name: node.name,
+            nativePath: node.nativePath,
+            volumeId: node.volumeId,
+          },
+        ],
+      };
+    });
+  };
+
+  const handleUnpinFolder = (pinId: string) => {
+    setSettings((prev) => {
+      const current = prev.pinnedFolders || [];
+      const target = current.find((p) => p.id === pinId);
+      if (target) showToast(`Unpinned "${target.name}"`);
+      return { ...prev, pinnedFolders: current.filter((p) => p.id !== pinId) };
+    });
+  };
+
+  const handleOpenPinnedFolder = (pin: PinnedFolder) => {
+    if (isNativeMode && pin.nativePath) {
+      const existing = nodesById[pin.id];
+      if (!existing) {
+        const parentPath = pin.nativePath.slice(0, pin.nativePath.lastIndexOf('/'));
+        const now = Date.now();
+        setNodes((prev) =>
+          prev.some((n) => n.id === pin.id)
+            ? prev
+            : [
+                ...prev,
+                {
+                  id: pin.id,
+                  name: pin.name,
+                  kind: 'folder',
+                  parentId: parentPath ? nativeNodeId(parentPath) : primaryRootId,
+                  volumeId: pin.volumeId,
+                  size: 0,
+                  mimeType: 'inode/directory',
+                  createdAt: now,
+                  modifiedAt: now,
+                  nativePath: pin.nativePath,
+                },
+              ]
+        );
+      }
+      loadNativeFolder(pin.nativePath, pin.volumeId, true);
+      pushPaneHistory('primary', pin.id);
+      setActiveSection(pin.volumeId === 'sdcard' ? 'sdcard' : 'internal');
+      setSelectedIds(new Set());
+      setSearchQuery('');
+      setActivePane('primary');
+      return;
+    }
+    if (nodesById[pin.id] && !nodesById[pin.id].trashed) {
+      navigateToFolder(pin.id, 'primary');
+    } else {
+      showToast(`Folder "${pin.name}" is no longer available`);
+    }
+  };
+
+  // Share selected file(s) via native Android share sheet or Web Share API
+  const handleShareNodes = async (ids: string[]) => {
+    const selected = ids.map((id) => nodesById[id]).filter(Boolean);
+    if (selected.length === 0) return;
+
+    const files = selected.filter((n) => n.kind === 'file');
+    if (files.length === 0) {
+      showToast('Select files to share (or zip a folder first)');
+      return;
+    }
+
+    if (isNativeMode) {
+      const paths = files.map((f) => f.nativePath).filter((p): p is string => Boolean(p));
+      if (paths.length === 0) {
+        showToast('No shareable files found');
+        return;
+      }
+      const res = shareNativeFiles(paths);
+      if (!res.ok) {
+        showToast(res.error || 'Could not share file(s)');
+      }
+      return;
+    }
+
+    // Web Share API / download fallback
+    try {
+      const webFiles: File[] = [];
+      for (const f of files) {
+        let blob: Blob | null = null;
+        if (f.hasBlob) {
+          blob = (await getBlob(f.id)) || null;
+        } else if (typeof f.textContent === 'string') {
+          blob = new Blob([f.textContent], { type: f.mimeType || 'text/plain' });
+        } else if (f.previewUrl) {
+          const resp = await fetch(f.previewUrl);
+          if (resp.ok) blob = await resp.blob();
+        } else if (f.isSample && isPdfFile(f)) {
+          blob = generateSampleManualPdfBlob();
+        } else {
+          blob = new Blob([`FS File Manager sample file: ${f.name}\n`], {
+            type: 'text/plain',
+          });
+        }
+        if (blob) {
+          webFiles.push(new File([blob], f.name, { type: f.mimeType || blob.type || 'application/octet-stream' }));
+        }
+      }
+      if (webFiles.length === 0) {
+        showToast('Could not prepare file(s) to share');
+        return;
+      }
+      if (
+        typeof navigator !== 'undefined' &&
+        typeof navigator.share === 'function' &&
+        (!navigator.canShare || navigator.canShare({ files: webFiles }))
+      ) {
+        await navigator.share({ files: webFiles });
+      } else if (webFiles.length === 1) {
+        triggerDownload(webFiles[0], webFiles[0].name);
+        showToast(`Downloaded "${webFiles[0].name}" (sharing unsupported here)`);
+      } else {
+        showToast('Sharing multiple files is supported in the Android app');
+      }
+    } catch (err) {
+      if ((err as { name?: string })?.name !== 'AbortError') {
+        showToast('Could not share selected file(s)');
+      }
+    }
+  };
+
   // Compress to .zip
   const handleCompress = async (ids: string[]) => {
     if (ids.length === 0) return;
@@ -1402,7 +1574,7 @@ export default function App() {
 
     try {
       const parentId = node.parentId || primaryRootId;
-      const folderName = node.name.replace(/\.zip$/i, '') || 'Extracted';
+      const folderName = node.name.replace(/\.[^.]+$/, '') || 'Extracted';
       const siblings = new Set(
         nodes.filter((n) => !n.trashed && n.parentId === parentId).map((n) => n.name)
       );
@@ -1703,19 +1875,32 @@ export default function App() {
     });
   };
 
-  // Open node (navigate folder, prompt APK install on Android, or open preview)
+  // Open node (navigate folder, prompt APK install on Android, browse ZIP-like files as folders, or open preview)
   const handleOpenNode = (node: FileNode, visibleFiles: FileNode[], pane: 'primary' | 'secondary' = 'primary') => {
     if (node.kind === 'folder') {
       navigateToFolder(node.id, pane);
       return;
     }
-    if (getExtension(node.name) === 'apk' && node.nativePath) {
+    const ext = getExtension(node.name);
+    if (ext === 'apk' && node.nativePath) {
       const res = installNativeApk(node.nativePath);
       if (!res.ok) {
         showToast(res.error || 'Could not launch APK installer');
       } else if (res.needsPermission) {
         showToast('Allow "Install unknown apps" for FS File Manager, then tap again');
       }
+      return;
+    }
+    // Dedicated rich readers for Office/PDF stay in PreviewModal
+    const isRichDoc = ['pdf', 'docx', 'xlsx', 'xls', 'ods', 'pptx'].includes(ext);
+    if (
+      !isRichDoc &&
+      ext !== 'apk' &&
+      (isAutoBrowsableZipExtension(node.name) ||
+        node.isZipLike ||
+        (node.nativePath && isNativeZipArchive(node.nativePath)))
+    ) {
+      setZipBrowserNode(node);
       return;
     }
     setPreviewState({
@@ -1756,8 +1941,20 @@ export default function App() {
       setPermissionOpen(false);
       return true;
     }
+    if (zipBrowserNode) {
+      if (zipBackRef.current) return zipBackRef.current();
+      setNativeImmersiveFullscreen(false);
+      setZipBrowserNode(null);
+      return true;
+    }
     if (previewState) {
+      if (previewBackRef.current) return previewBackRef.current();
+      setNativeImmersiveFullscreen(false);
       setPreviewState(null);
+      return true;
+    }
+    if (folderAnalyzerOpen) {
+      setFolderAnalyzerOpen(false);
       return true;
     }
     if (propertiesNodeId) {
@@ -1792,8 +1989,9 @@ export default function App() {
       setSelectedIds(new Set());
       return true;
     }
-    if (searchQuery.trim()) {
+    if (searchQuery.trim() || searchExpanded) {
       setSearchQuery('');
+      setSearchExpanded(false);
       return true;
     }
     if (activeSection === 'internal' || activeSection === 'sdcard' || activeSection === 'downloads') {
@@ -1878,6 +2076,9 @@ export default function App() {
         onToggleShowHidden={() =>
           setSettings((prev) => ({ ...prev, showHidden: !prev.showHidden }))
         }
+        pinnedFolders={pinnedFolders}
+        onOpenPinnedFolder={handleOpenPinnedFolder}
+        onUnpinFolder={handleUnpinFolder}
         onOpenLocalFolder={handleOpenLocalFolder}
         onOpenPermissions={() => setPermissionOpen(true)}
         permissionStatus={permissionStatus}
@@ -1927,47 +2128,83 @@ export default function App() {
               )}
             </div>
 
-            <div className="flex items-center gap-2 min-w-0">
-              {/* Search bar */}
-              <div className="relative w-36 sm:w-56 md:w-64 min-w-0">
-                <Search className="w-4 h-4 text-white/75 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  type="text"
-                  value={searchQuery}
-                  onChange={(e) => {
-                    setSearchQuery(e.target.value);
-                    if (
-                      e.target.value.trim() &&
-                      ['home', 'analyzer', 'apps', 'tools'].includes(activeSection)
-                    ) {
-                      setActiveSection('internal');
-                    }
-                  }}
-                  placeholder="Search files…"
-                  className="w-full h-8.5 pl-8 pr-7 rounded-lg bg-white/15 hover:bg-white/20 focus:bg-white text-[13px] text-white focus:text-slate-900 placeholder:text-white/70 focus:placeholder:text-slate-400 focus:outline-none transition-colors"
-                />
-                {searchQuery && (
+            <div className="flex items-center gap-1 min-w-0">
+              {/* Icon-only expandable Search bar */}
+              {searchExpanded || searchQuery ? (
+                <div className="relative w-36 sm:w-56 md:w-64 min-w-0">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    autoFocus
+                    value={searchQuery}
+                    onChange={(e) => {
+                      setSearchQuery(e.target.value);
+                      if (
+                        e.target.value.trim() &&
+                        ['home', 'analyzer', 'apps', 'tools'].includes(activeSection)
+                      ) {
+                        setActiveSection('internal');
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        setSearchQuery('');
+                        setSearchExpanded(false);
+                      }
+                    }}
+                    placeholder="Search files…"
+                    className="w-full h-8.5 pl-8 pr-7 rounded-lg bg-white text-[13px] text-slate-900 placeholder:text-slate-400 focus:outline-none shadow-xs"
+                  />
                   <button
-                    onClick={() => setSearchQuery('')}
-                    aria-label="Clear search"
-                    className="absolute right-2 top-1/2 -translate-y-1/2 text-white/80 hover:text-white"
+                    onClick={() => {
+                      setSearchQuery('');
+                      setSearchExpanded(false);
+                    }}
+                    aria-label="Close search"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-800"
                   >
                     <X className="w-3.5 h-3.5" />
                   </button>
-                )}
-              </div>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setSearchExpanded(true)}
+                  title="Search files"
+                  aria-label="Search files"
+                  className="p-2 rounded-full text-white/90 hover:bg-white/15 shrink-0"
+                >
+                  <Search className="w-[18px] h-[18px]" />
+                </button>
+              )}
 
               {isExplorerView && (
                 <>
                   <button
+                    type="button"
+                    onClick={() =>
+                      setCreateModal({ open: true, mode: 'folder', parentId: activeTargetFolderId })
+                    }
+                    title="New Folder"
+                    aria-label="New Folder"
+                    className="inline-flex items-center gap-1 px-2 py-1.5 rounded-full text-white/95 hover:bg-white/15 shrink-0"
+                  >
+                    <FolderPlus className="w-[18px] h-[18px]" />
+                    <span className="hidden sm:inline text-[12.5px] font-medium">New</span>
+                  </button>
+
+                  <button
+                    type="button"
                     onClick={() => setViewOptionsOpen(true)}
                     title="View and sort options"
+                    aria-label="View and sort options"
                     className="p-2 rounded-full text-white/90 hover:bg-white/15 shrink-0"
                   >
                     <SlidersHorizontal className="w-[18px] h-[18px]" />
                   </button>
 
                   <button
+                    type="button"
                     onClick={handleToggleDualPane}
                     title="Toggle dual-pane split view"
                     className={`hidden md:flex p-2 rounded-full shrink-0 transition-colors ${
@@ -2173,10 +2410,14 @@ export default function App() {
                   setCreateModal({ open: true, mode: 'folder', parentId: tid })
                 }
                 onSortChange={(k) => handleSortChange(k, primaryScopeKey)}
-                onOpenViewOptions={() => {
+                onAnalyzeFolder={() => {
                   setActivePane('primary');
-                  setViewOptionsOpen(true);
+                  setFolderAnalyzerOpen(true);
                 }}
+                onOpenAsZip={(n) => setZipBrowserNode(n)}
+                pinnedFolderIds={pinnedFolderIds}
+                onTogglePinFolder={handleTogglePinFolder}
+                onShare={handleShareNodes}
                 searchQuery={searchQuery}
                 onSearchChange={setSearchQuery}
                 compact={settings.dualPane}
@@ -2242,10 +2483,14 @@ export default function App() {
                     setCreateModal({ open: true, mode: 'folder', parentId: tid })
                   }
                   onSortChange={(k) => handleSortChange(k, secondaryScopeKey)}
-                  onOpenViewOptions={() => {
+                  onAnalyzeFolder={() => {
                     setActivePane('secondary');
-                    setViewOptionsOpen(true);
+                    setFolderAnalyzerOpen(true);
                   }}
+                  onOpenAsZip={(n) => setZipBrowserNode(n)}
+                  pinnedFolderIds={pinnedFolderIds}
+                  onTogglePinFolder={handleTogglePinFolder}
+                  onShare={handleShareNodes}
                   searchQuery=""
                   compact
                   onClosePane={() => setSettings((prev) => ({ ...prev, dualPane: false }))}
@@ -2254,9 +2499,9 @@ export default function App() {
             </div>
           )}
 
-          {/* Classic EX File Manager Bottom Action Dock (contextual: Paste / Multi-Select / Quick Tools) */}
-          {(clipboard || isExplorerView) && (
-            <footer className="min-h-[58px] pb-safe bg-white dark:bg-[#161B22] border-t border-slate-200 dark:border-slate-800 px-2 sm:px-4 pt-1.5 pb-[calc(6px+var(--safe-bottom))] flex items-center justify-around sm:justify-center sm:gap-2 shrink-0 select-none">
+          {/* Contextual Bottom Action Bar (shown ONLY during clipboard or selection) */}
+          {(clipboard || selectedIds.size > 0) && (
+            <footer className="min-h-[58px] pb-safe bg-white dark:bg-[#161B22] border-t border-slate-200 dark:border-slate-800 px-2 sm:px-4 pt-1.5 pb-[calc(6px+var(--safe-bottom))] flex items-center overflow-x-auto explorer-scroll justify-start sm:justify-center gap-0.5 sm:gap-1.5 shrink-0 select-none">
                 {clipboard ? (
                   <>
                     <div className="hidden sm:flex items-center gap-2 mr-3 text-[13px] text-slate-600 dark:text-slate-300 min-w-0">
@@ -2270,14 +2515,14 @@ export default function App() {
                     </div>
                     <button
                       onClick={handlePaste}
-                      className="flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-2 px-5 py-1.5 rounded-lg bg-[#1D6FD8] text-white hover:bg-blue-700 text-[12.5px] font-semibold transition-colors"
+                      className="shrink-0 flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-2 px-5 py-1.5 rounded-lg bg-[#1D6FD8] text-white hover:bg-blue-700 text-[12.5px] font-semibold transition-colors"
                     >
                       <ClipboardPaste className="w-[18px] h-[18px]" />
                       <span>Paste</span>
                     </button>
                     <button
                       onClick={() => setClipboard(null)}
-                      className="flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-2 px-4 py-1.5 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 text-[12.5px] font-medium transition-colors"
+                      className="shrink-0 flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-2 px-4 py-1.5 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 text-[12.5px] font-medium transition-colors"
                     >
                       <X className="w-[18px] h-[18px]" />
                       <span>Cancel</span>
@@ -2288,118 +2533,140 @@ export default function App() {
                     <>
                       <button
                         onClick={() => handleRestoreNodes(Array.from(selectedIds))}
-                        className="flex flex-col items-center justify-center gap-0.5 px-4 sm:px-6 py-1 rounded-lg text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-500/10 text-[11px] font-medium"
+                        className="shrink-0 flex flex-col items-center justify-center gap-0.5 px-4 sm:px-6 py-1 rounded-lg text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-500/10 text-[11px] font-medium"
                       >
                         <RotateCcw className="w-[19px] h-[19px]" />
                         <span>Restore</span>
-                      </button>
-                      <button
-                        onClick={() => requestPermanentDelete(Array.from(selectedIds))}
-                        className="flex flex-col items-center justify-center gap-0.5 px-4 sm:px-6 py-1 rounded-lg text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10 text-[11px] font-medium"
-                      >
-                        <Trash2 className="w-[19px] h-[19px]" />
-                        <span>Delete</span>
-                      </button>
-                    </>
-                  ) : (
-                    <>
-                      <button
-                        onClick={() => {
-                          setClipboard({ mode: 'copy', nodeIds: Array.from(selectedIds) });
-                          showToast(`Copied ${selectedIds.size} item(s)`);
-                        }}
-                        className="flex flex-col items-center justify-center gap-0.5 px-3 sm:px-5 py-1 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium"
-                      >
-                        <ClipboardCopy className="w-[19px] h-[19px]" />
-                        <span>Copy</span>
-                      </button>
-                      <button
-                        onClick={() => {
-                          setClipboard({ mode: 'cut', nodeIds: Array.from(selectedIds) });
-                          showToast(`Cut ${selectedIds.size} item(s)`);
-                        }}
-                        className="flex flex-col items-center justify-center gap-0.5 px-3 sm:px-5 py-1 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium"
-                      >
-                        <Scissors className="w-[19px] h-[19px]" />
-                        <span>Cut</span>
-                      </button>
-                      <button
-                        onClick={() =>
-                          setPickerModal({ open: true, mode: 'move', ids: Array.from(selectedIds) })
-                        }
-                        className="flex flex-col items-center justify-center gap-0.5 px-3 sm:px-5 py-1 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium"
-                      >
-                        <FolderInput className="w-[19px] h-[19px]" />
-                        <span>Move</span>
                       </button>
                       {selectedIds.size === 1 && (
                         <button
                           onClick={() => {
                             const id = Array.from(selectedIds)[0];
-                            if (nodesById[id]) setRenameNode(nodesById[id]);
+                            if (nodesById[id]) setPropertiesNodeId(id);
                           }}
-                          className="flex flex-col items-center justify-center gap-0.5 px-3 sm:px-5 py-1 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium"
+                          className="shrink-0 flex flex-col items-center justify-center gap-0.5 px-4 sm:px-6 py-1 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium"
                         >
-                          <Edit3 className="w-[19px] h-[19px]" />
-                          <span>Rename</span>
+                          <Info className="w-[19px] h-[19px]" />
+                          <span>Properties</span>
                         </button>
                       )}
                       <button
-                        onClick={() => handleCompress(Array.from(selectedIds))}
-                        className="flex flex-col items-center justify-center gap-0.5 px-3 sm:px-5 py-1 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium"
-                      >
-                        <Archive className="w-[19px] h-[19px]" />
-                        <span>Zip</span>
-                      </button>
-                      <button
-                        onClick={() => handleTrashNodes(Array.from(selectedIds))}
-                        className="flex flex-col items-center justify-center gap-0.5 px-3 sm:px-5 py-1 rounded-lg text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10 text-[11px] font-medium"
+                        onClick={() => requestPermanentDelete(Array.from(selectedIds))}
+                        className="shrink-0 flex flex-col items-center justify-center gap-0.5 px-4 sm:px-6 py-1 rounded-lg text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10 text-[11px] font-medium"
                       >
                         <Trash2 className="w-[19px] h-[19px]" />
                         <span>Delete</span>
                       </button>
                     </>
-                  )
-                ) : (
-                  <>
-                    <button
-                      onClick={() =>
-                        setCreateModal({ open: true, mode: 'folder', parentId: activeTargetFolderId })
-                      }
-                      className="flex flex-col items-center justify-center gap-0.5 px-5 py-1 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium"
-                    >
-                      <FolderPlus className="w-[19px] h-[19px] text-amber-500" />
-                      <span>New Folder</span>
-                    </button>
-                    <button
-                      onClick={() => setViewOptionsOpen(true)}
-                      className="flex flex-col items-center justify-center gap-0.5 px-5 py-1 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium"
-                    >
-                      <SlidersHorizontal className="w-[19px] h-[19px] text-[#1D6FD8] dark:text-blue-400" />
-                      <span>View &amp; Sort</span>
-                    </button>
-                    <button
-                      onClick={handleToggleDualPane}
-                      className={`hidden md:flex flex-col items-center justify-center gap-0.5 px-5 py-1 rounded-lg text-[11px] font-medium ${
-                        settings.dualPane
-                          ? 'text-[#1D6FD8] dark:text-blue-400 bg-blue-50 dark:bg-blue-500/15'
-                          : 'text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
-                      }`}
-                    >
-                      <Columns2 className="w-[19px] h-[19px]" />
-                      <span>Split</span>
-                    </button>
-                  </>
-                )}
+                  ) : (() => {
+                    const firstSelectedId = Array.from(selectedIds)[0];
+                    const singleNode = selectedIds.size === 1 ? nodesById[firstSelectedId] : null;
+                    const singleFolder = singleNode?.kind === 'folder' ? singleNode : null;
+                    const isPinned = singleFolder ? pinnedFolderIds.has(singleFolder.id) : false;
+                    return (
+                      <>
+                        <button
+                          onClick={() => {
+                            setClipboard({ mode: 'copy', nodeIds: Array.from(selectedIds) });
+                            showToast(`Copied ${selectedIds.size} item(s)`);
+                          }}
+                          className="shrink-0 flex flex-col items-center justify-center gap-0.5 px-3 sm:px-4 py-1 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium"
+                        >
+                          <ClipboardCopy className="w-[19px] h-[19px]" />
+                          <span>Copy</span>
+                        </button>
+                        <button
+                          onClick={() => {
+                            setClipboard({ mode: 'cut', nodeIds: Array.from(selectedIds) });
+                            showToast(`Cut ${selectedIds.size} item(s)`);
+                          }}
+                          className="shrink-0 flex flex-col items-center justify-center gap-0.5 px-3 sm:px-4 py-1 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium"
+                        >
+                          <Scissors className="w-[19px] h-[19px]" />
+                          <span>Cut</span>
+                        </button>
+                        <button
+                          onClick={() =>
+                            setPickerModal({ open: true, mode: 'move', ids: Array.from(selectedIds) })
+                          }
+                          className="shrink-0 flex flex-col items-center justify-center gap-0.5 px-3 sm:px-4 py-1 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium"
+                        >
+                          <FolderInput className="w-[19px] h-[19px]" />
+                          <span>Move</span>
+                        </button>
+                        <button
+                          onClick={() => handleShareNodes(Array.from(selectedIds))}
+                          className="shrink-0 flex flex-col items-center justify-center gap-0.5 px-3 sm:px-4 py-1 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium"
+                        >
+                          <Share2 className="w-[19px] h-[19px]" />
+                          <span>Share</span>
+                        </button>
+                        {singleFolder && (
+                          <button
+                            onClick={() => handleTogglePinFolder(singleFolder)}
+                            className={`shrink-0 flex flex-col items-center justify-center gap-0.5 px-3 sm:px-4 py-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium ${
+                              isPinned
+                                ? 'text-amber-600 dark:text-amber-400'
+                                : 'text-slate-700 dark:text-slate-200'
+                            }`}
+                          >
+                            {isPinned ? (
+                              <PinOff className="w-[19px] h-[19px]" />
+                            ) : (
+                              <Pin className="w-[19px] h-[19px]" />
+                            )}
+                            <span>{isPinned ? 'Unpin' : 'Pin'}</span>
+                          </button>
+                        )}
+                        {singleNode && (
+                          <button
+                            onClick={() => setRenameNode(singleNode)}
+                            className="shrink-0 flex flex-col items-center justify-center gap-0.5 px-3 sm:px-4 py-1 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium"
+                          >
+                            <Edit3 className="w-[19px] h-[19px]" />
+                            <span>Rename</span>
+                          </button>
+                        )}
+                        <button
+                          onClick={() => handleCompress(Array.from(selectedIds))}
+                          className="shrink-0 flex flex-col items-center justify-center gap-0.5 px-3 sm:px-4 py-1 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium"
+                        >
+                          <Archive className="w-[19px] h-[19px]" />
+                          <span>Zip</span>
+                        </button>
+                        {singleNode && (
+                          <button
+                            onClick={() => setPropertiesNodeId(singleNode.id)}
+                            className="shrink-0 flex flex-col items-center justify-center gap-0.5 px-3 sm:px-4 py-1 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium"
+                          >
+                            <Info className="w-[19px] h-[19px]" />
+                            <span>Properties</span>
+                          </button>
+                        )}
+                        <button
+                          onClick={() => handleTrashNodes(Array.from(selectedIds))}
+                          className="shrink-0 flex flex-col items-center justify-center gap-0.5 px-3 sm:px-4 py-1 rounded-lg text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10 text-[11px] font-medium"
+                        >
+                          <Trash2 className="w-[19px] h-[19px]" />
+                          <span>Delete</span>
+                        </button>
+                      </>
+                    );
+                  })()
+                ) : null}
               </footer>
             )}
 
-          {/* Subtle Toast positioned above bottom dock */}
+          {/* Subtle Toast positioned cleanly above bottom safe area / dock */}
           {toast && (
             <div
               key={toast.id}
               role="status"
-              className="fixed bottom-[calc(72px+var(--safe-bottom))] left-1/2 -translate-x-1/2 z-40 px-4 py-2 rounded-full bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-[13px] font-medium shadow-lg whitespace-nowrap"
+              className={`fixed ${
+                clipboard || selectedIds.size > 0
+                  ? 'bottom-[calc(72px+var(--safe-bottom))]'
+                  : 'bottom-[calc(18px+var(--safe-bottom))]'
+              } left-1/2 -translate-x-1/2 z-40 px-4 py-2 rounded-full bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-[13px] font-medium shadow-lg whitespace-nowrap`}
             >
               {toast.text}
             </div>
@@ -2420,6 +2687,30 @@ export default function App() {
         onExtractZip={handleExtractZip}
         onOpenProperties={(n) => setPropertiesNodeId(n.id)}
         onNotify={showToast}
+        backRef={previewBackRef}
+      />
+
+      {/* ZIP / Archive Folder Browser Modal */}
+      <ZipBrowserModal
+        node={zipBrowserNode}
+        onClose={() => {
+          setNativeImmersiveFullscreen(false);
+          setZipBrowserNode(null);
+        }}
+        onExtractAll={handleExtractZip}
+        onNotify={showToast}
+        backRef={zipBackRef}
+      />
+
+      {/* Current Folder Storage Analyzer Modal */}
+      <FolderAnalyzerModal
+        open={folderAnalyzerOpen}
+        folderNode={nodesById[activeTargetFolderId] || null}
+        allNodes={nodes}
+        nodesById={nodesById}
+        onClose={() => setFolderAnalyzerOpen(false)}
+        onOpenFolder={(fid) => navigateToFolder(fid, activePane)}
+        onPreviewFile={(file) => setPreviewState({ nodeId: file.id, galleryIds: [file.id] })}
       />
 
       {/* Create Folder / File Modal */}

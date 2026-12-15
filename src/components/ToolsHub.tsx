@@ -1,13 +1,17 @@
 import React, { useMemo, useRef, useState } from 'react';
+import JSZip from 'jszip';
 import {
   AudioLines,
   Check,
   Code2,
   Copy,
   Download,
+  FileCode2,
   Files,
   FolderOpen,
   Image as ImageIcon,
+  Info,
+  Package,
   Save,
   ShieldCheck,
   Trash2,
@@ -15,7 +19,7 @@ import {
 import { FileNode } from '../types/fs';
 import { buildNodePath, formatBytes } from '../utils/format';
 
-export type ToolId = 'image' | 'audio' | 'hash' | 'duplicates' | 'text';
+export type ToolId = 'image' | 'audio' | 'hash' | 'duplicates' | 'text' | 'html2apk';
 
 interface ToolsHubProps {
   initialTool?: ToolId;
@@ -68,6 +72,13 @@ const TOOL_TABS: Array<{
     desc: 'Encode, decode & format',
     Icon: Code2,
     colorCls: 'text-indigo-500',
+  },
+  {
+    id: 'html2apk',
+    label: 'HTML to APK',
+    desc: 'Build Android app project',
+    Icon: Package,
+    colorCls: 'text-emerald-600 dark:text-emerald-400',
   },
 ];
 
@@ -154,7 +165,7 @@ export const ToolsHub: React.FC<ToolsHubProps> = ({
   return (
     <div className="max-w-[1040px] mx-auto px-3 sm:px-5 py-4 space-y-4">
       {/* Tool Selector Strip */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
         {TOOL_TABS.map((t) => {
           const active = activeTool === t.id;
           return (
@@ -197,6 +208,9 @@ export const ToolsHub: React.FC<ToolsHubProps> = ({
       )}
       {activeTool === 'text' && (
         <TextUtilityTool onSave={onSaveConvertedFile} onNotify={onNotify} />
+      )}
+      {activeTool === 'html2apk' && (
+        <HtmlToApkTool onSave={onSaveConvertedFile} onNotify={onNotify} />
       )}
     </div>
   );
@@ -1019,6 +1033,527 @@ const TextUtilityTool: React.FC<{
             >
               <Save className="w-3.5 h-3.5" />
               <span>Save as .txt</span>
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+/* ---------- 6. HTML to APK Android Project Builder ---------- */
+const SAMPLE_HTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>My HTML App</title>
+  <style>
+    body { margin: 0; font-family: system-ui, sans-serif; display: grid; place-items: center; min-height: 100vh; background: #0f172a; color: #f8fafc; }
+    .card { text-align: center; padding: 2rem; border-radius: 1rem; background: #1e293b; box-shadow: 0 10px 30px rgba(0,0,0,.35); }
+    button { margin-top: 1rem; padding: .7rem 1.4rem; border: 0; border-radius: .6rem; background: #2563eb; color: #fff; font-weight: 600; font-size: 1rem; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Hello Android!</h1>
+    <p>Built from a single HTML file.</p>
+    <button onclick="document.querySelector('h1').textContent='It Works!'">Tap Me</button>
+  </div>
+</body>
+</html>`;
+
+async function resizeImageToPngBytes(dataUrl: string, size: number): Promise<Uint8Array> {
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const el = new Image();
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error('Invalid icon image'));
+    el.src = dataUrl;
+  });
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Canvas unavailable');
+  const scale = Math.max(size / img.naturalWidth, size / img.naturalHeight);
+  const w = img.naturalWidth * scale;
+  const h = img.naturalHeight * scale;
+  ctx.drawImage(img, (size - w) / 2, (size - h) / 2, w, h);
+  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
+  if (!blob) throw new Error('Failed to encode PNG icon');
+  return new Uint8Array(await blob.arrayBuffer());
+}
+
+const HtmlToApkTool: React.FC<{
+  onSave: (name: string, blob: Blob) => Promise<void>;
+  onNotify: (msg: string) => void;
+}> = ({ onSave, onNotify }) => {
+  const htmlInputRef = useRef<HTMLInputElement>(null);
+  const iconInputRef = useRef<HTMLInputElement>(null);
+  const [appName, setAppName] = useState('My HTML App');
+  const [packageName, setPackageName] = useState('com.example.myhtmlapp');
+  const [versionName, setVersionName] = useState('1.0.0');
+  const [versionCode, setVersionCode] = useState(1);
+  const [orientation, setOrientation] = useState<'sensor' | 'portrait' | 'landscape'>('sensor');
+  const [fullscreen, setFullscreen] = useState(true);
+  const [htmlContent, setHtmlContent] = useState(SAMPLE_HTML);
+  const [htmlFileName, setHtmlFileName] = useState('index.html');
+  const [iconDataUrl, setIconDataUrl] = useState<string | null>(null);
+  const [building, setBuilding] = useState(false);
+  const [outBlob, setOutBlob] = useState<Blob | null>(null);
+  const [outName, setOutName] = useState('');
+
+  const sanitizePkg = (val: string) =>
+    val
+      .toLowerCase()
+      .replace(/[^a-z0-9._]/g, '')
+      .replace(/\.+/g, '.');
+
+  const handlePickHtml = async (file?: File) => {
+    if (!file) return;
+    const text = await file.text();
+    setHtmlContent(text);
+    setHtmlFileName(file.name);
+    const titleMatch = text.match(/<title[^>]*>([^<]+)<\/title>/i);
+    if (titleMatch?.[1]?.trim()) {
+      const cleanTitle = titleMatch[1].trim().slice(0, 40);
+      setAppName(cleanTitle);
+      const slug = cleanTitle.toLowerCase().replace(/[^a-z0-9]+/g, '') || 'app';
+      setPackageName(`com.example.${slug}`);
+    }
+    setOutBlob(null);
+    onNotify(`Loaded ${file.name}`);
+  };
+
+  const handlePickIcon = (file?: File) => {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') setIconDataUrl(reader.result);
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleGenerate = async () => {
+    const cleanName = appName.trim() || 'My HTML App';
+    const cleanPkg = sanitizePkg(packageName.trim());
+    if (!/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/.test(cleanPkg)) {
+      onNotify('Package ID must look like com.example.myapp');
+      return;
+    }
+    if (!htmlContent.trim()) {
+      onNotify('Please paste or select HTML content first');
+      return;
+    }
+
+    setBuilding(true);
+    try {
+      const zip = new JSZip();
+      const slug = cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'html-app';
+
+      zip.file('www/index.html', htmlContent);
+      zip.file(
+        'package.json',
+        JSON.stringify(
+          {
+            name: slug,
+            version: versionName.trim() || '1.0.0',
+            private: true,
+            scripts: {
+              setup: 'node scripts/setup-app.mjs',
+            },
+            dependencies: {
+              '@capacitor/core': '^7.0.0',
+              '@capacitor/android': '^7.0.0',
+            },
+            devDependencies: {
+              '@capacitor/cli': '^7.0.0',
+            },
+          },
+          null,
+          2
+        )
+      );
+
+      zip.file(
+        'capacitor.config.json',
+        JSON.stringify(
+          {
+            appId: cleanPkg,
+            appName: cleanName,
+            webDir: 'www',
+            android: {
+              allowMixedContent: true,
+            },
+          },
+          null,
+          2
+        )
+      );
+
+      const setupScript = `import fs from 'node:fs';
+import path from 'node:path';
+
+const manifestPath = path.join('android', 'app', 'src', 'main', 'AndroidManifest.xml');
+if (fs.existsSync(manifestPath)) {
+  let xml = fs.readFileSync(manifestPath, 'utf8');
+  xml = xml.replace(/<activity([\\s\\S]*?)android:name="\\.MainActivity"/, (m, rest) => {
+    if (rest.includes('android:screenOrientation')) return m;
+    return \`<activity\${rest}android:screenOrientation="${orientation}" android:name=".MainActivity"\`;
+  });
+  fs.writeFileSync(manifestPath, xml, 'utf8');
+}
+
+const buildGradle = path.join('android', 'app', 'build.gradle');
+if (fs.existsSync(buildGradle)) {
+  let g = fs.readFileSync(buildGradle, 'utf8');
+  g = g.replace(/versionCode\\s+\\d+/, 'versionCode ${Math.max(1, Math.floor(versionCode) || 1)}');
+  g = g.replace(/versionName\\s+"[^"]+"/, 'versionName "${(versionName.trim() || '1.0.0').replace(/"/g, '')}"');
+  fs.writeFileSync(buildGradle, g, 'utf8');
+}
+
+const iconRoot = 'android-icons';
+if (fs.existsSync(iconRoot)) {
+  for (const dir of fs.readdirSync(iconRoot)) {
+    const src = path.join(iconRoot, dir, 'ic_launcher.png');
+    const dstDir = path.join('android', 'app', 'src', 'main', 'res', dir);
+    if (fs.existsSync(src) && fs.existsSync(dstDir)) {
+      fs.copyFileSync(src, path.join(dstDir, 'ic_launcher.png'));
+      fs.copyFileSync(src, path.join(dstDir, 'ic_launcher_round.png'));
+    }
+  }
+}
+
+${fullscreen ? `
+// Enable immersive fullscreen with auto-hiding status bar on swipe
+const javaRoot = path.join('android', 'app', 'src', 'main', 'java');
+function findMainActivity(dir) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      const hit = findMainActivity(full);
+      if (hit) return hit;
+    } else if (entry.name === 'MainActivity.java') return full;
+  }
+  return null;
+}
+if (fs.existsSync(javaRoot)) {
+  const ma = findMainActivity(javaRoot);
+  if (ma) {
+    const pkgLine = fs.readFileSync(ma, 'utf8').match(/^package\\s+[^;]+;/m)?.[0] || 'package ${cleanPkg};';
+    fs.writeFileSync(ma, \`\${pkgLine}
+
+import android.os.Bundle;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
+import com.getcapacitor.BridgeActivity;
+
+public class MainActivity extends BridgeActivity {
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        hideSystemBars();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) hideSystemBars();
+    }
+
+    private void hideSystemBars() {
+        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+        WindowInsetsControllerCompat controller = WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+        if (controller != null) {
+            controller.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            controller.hide(WindowInsetsCompat.Type.statusBars());
+        }
+    }
+}
+\`, 'utf8');
+  }
+}
+` : ''}
+console.log('Configured Android wrapper for ${cleanName}');
+`;
+      zip.file('scripts/setup-app.mjs', setupScript);
+
+      if (iconDataUrl) {
+        const densities: Array<[string, number]> = [
+          ['mipmap-mdpi', 48],
+          ['mipmap-hdpi', 72],
+          ['mipmap-xhdpi', 96],
+          ['mipmap-xxhdpi', 144],
+          ['mipmap-xxxhdpi', 192],
+        ];
+        for (const [folder, px] of densities) {
+          const bytes = await resizeImageToPngBytes(iconDataUrl, px);
+          zip.file(`android-icons/${folder}/ic_launcher.png`, bytes);
+        }
+      }
+
+      zip.file(
+        '.github/workflows/build-apk.yml',
+        `name: Build Signed APK
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: android-actions/setup-android@v3
+      - name: Cache debug keystore (enables in-place APK updates)
+        uses: actions/cache@v5
+        with:
+          path: ~/.android/debug.keystore
+          key: html2apk-keystore-${cleanPkg}
+      - run: npm install
+      - run: npx cap add android
+      - run: node scripts/setup-app.mjs
+      - run: npx cap sync android
+      - name: Build Debug APK
+        working-directory: android
+        run: ./gradlew assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v5
+        with:
+          name: ${slug}-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+`
+      );
+
+      zip.file(
+        'README.md',
+        `# ${cleanName} (Android APK Project)
+
+Package ID: \`${cleanPkg}\`  
+Version: \`${versionName.trim() || '1.0.0'}\` (code \`${versionCode}\`)  
+Fullscreen Auto-Hide Status Bar: \`${fullscreen ? 'Enabled' : 'Disabled'}\`  
+Orientation: \`${orientation}\`
+
+## Build your installable .APK in 3 steps (no Android Studio needed)
+1. Unzip this folder and push it to a new GitHub repository.
+2. Open the **Actions** tab on GitHub — the included workflow compiles and signs \`app-debug.apk\` automatically.
+3. Download the APK artifact from the completed run and install it on your Android phone.
+
+Because the workflow caches \`~/.android/debug.keystore\`, future pushes update the installed app in place without uninstalling.
+`
+      );
+
+      const blob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE' });
+      const fileName = `${slug}-apk-project.zip`;
+      setOutBlob(blob);
+      setOutName(fileName);
+      onNotify(`Generated ${fileName} (${formatBytes(blob.size)})`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to build APK project');
+    } finally {
+      setBuilding(false);
+    }
+  };
+
+  return (
+    <div className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+      <div className="flex items-start justify-between gap-3 flex-wrap">
+        <div>
+          <h2 className="font-display text-[16px] font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+            <Package className="w-5 h-5 text-emerald-600 dark:text-emerald-400" />
+            <span>HTML to APK Project Builder</span>
+          </h2>
+          <p className="mt-0.5 text-[12.5px] text-slate-500 dark:text-slate-400">
+            Package any HTML file into a ready-to-build Android APK project with custom icon,
+            fullscreen mode, and automatic GitHub Actions signing.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => htmlInputRef.current?.click()}
+          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-[13px] font-semibold bg-[#1D6FD8] text-white hover:bg-blue-700"
+        >
+          <FileCode2 className="w-4 h-4" />
+          <span>Load .html</span>
+        </button>
+        <input
+          ref={htmlInputRef}
+          type="file"
+          accept=".html,.htm,text/html"
+          className="hidden"
+          onChange={(e) => {
+            handlePickHtml(e.target.files?.[0]);
+            e.target.value = '';
+          }}
+        />
+      </div>
+
+      {/* Honest build note */}
+      <div className="p-3 rounded-xl bg-blue-50 dark:bg-blue-500/10 border border-blue-200/80 dark:border-blue-500/25 flex items-start gap-2.5 text-[12px] text-blue-900 dark:text-blue-200">
+        <Info className="w-4 h-4 shrink-0 mt-0.5 text-blue-600 dark:text-blue-400" />
+        <span>
+          Compiling and cryptographically signing a binary Android <code>.apk</code> requires the
+          Android SDK compiler (<code>aapt2</code> / <code>d8</code> / <code>apksigner</code>). This
+          tool outputs a complete <strong>APK project .zip</strong> with a pre-configured GitHub
+          Actions workflow that builds a real signed <code>.apk</code> automatically in the cloud.
+        </span>
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+        <label className="space-y-1 text-[12px]">
+          <span className="font-semibold text-slate-600 dark:text-slate-300">App Name</span>
+          <input
+            type="text"
+            value={appName}
+            onChange={(e) => setAppName(e.target.value)}
+            placeholder="My HTML App"
+            className="w-full px-3 py-2 rounded-xl text-[13px] bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
+          />
+        </label>
+        <label className="space-y-1 text-[12px]">
+          <span className="font-semibold text-slate-600 dark:text-slate-300">Package ID</span>
+          <input
+            type="text"
+            value={packageName}
+            onChange={(e) => setPackageName(sanitizePkg(e.target.value))}
+            placeholder="com.example.myhtmlapp"
+            className="w-full px-3 py-2 rounded-xl text-[13px] font-mono bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
+          />
+        </label>
+        <label className="space-y-1 text-[12px]">
+          <span className="font-semibold text-slate-600 dark:text-slate-300">Version Name</span>
+          <input
+            type="text"
+            value={versionName}
+            onChange={(e) => setVersionName(e.target.value)}
+            className="w-full px-3 py-2 rounded-xl text-[13px] font-mono bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
+          />
+        </label>
+        <div className="grid grid-cols-2 gap-2.5">
+          <label className="space-y-1 text-[12px]">
+            <span className="font-semibold text-slate-600 dark:text-slate-300">Version Code</span>
+            <input
+              type="number"
+              min={1}
+              value={versionCode}
+              onChange={(e) => setVersionCode(Math.max(1, Number(e.target.value) || 1))}
+              className="w-full px-3 py-2 rounded-xl text-[13px] font-mono bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
+            />
+          </label>
+          <label className="space-y-1 text-[12px]">
+            <span className="font-semibold text-slate-600 dark:text-slate-300">Orientation</span>
+            <select
+              value={orientation}
+              onChange={(e) => setOrientation(e.target.value as 'sensor' | 'portrait' | 'landscape')}
+              className="w-full px-2.5 py-2 rounded-xl text-[13px] bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
+            >
+              <option value="sensor">Auto</option>
+              <option value="portrait">Portrait</option>
+              <option value="landscape">Landscape</option>
+            </select>
+          </label>
+        </div>
+      </div>
+
+      {/* App icon + Fullscreen toggle */}
+      <div className="flex flex-wrap items-center justify-between gap-4 p-3.5 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800">
+        <div className="flex items-center gap-3">
+          <div className="w-12 h-12 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 overflow-hidden flex items-center justify-center shrink-0">
+            {iconDataUrl ? (
+              <img src={iconDataUrl} alt="App icon preview" className="w-full h-full object-cover" />
+            ) : (
+              <ImageIcon className="w-5 h-5 text-slate-400" />
+            )}
+          </div>
+          <div className="space-y-1">
+            <button
+              type="button"
+              onClick={() => iconInputRef.current?.click()}
+              className="px-3 py-1.5 rounded-lg text-[12px] font-medium bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200"
+            >
+              {iconDataUrl ? 'Change App Icon' : 'Choose App Icon'}
+            </button>
+            <div className="text-[11px] text-slate-400">Auto-resized to mdpi–xxxhdpi PNGs</div>
+          </div>
+          <input
+            ref={iconInputRef}
+            type="file"
+            accept="image/*"
+            className="hidden"
+            onChange={(e) => {
+              handlePickIcon(e.target.files?.[0]);
+              e.target.value = '';
+            }}
+          />
+        </div>
+
+        <label className="inline-flex items-center gap-2.5 text-[13px] text-slate-700 dark:text-slate-200 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={fullscreen}
+            onChange={(e) => setFullscreen(e.target.checked)}
+            className="w-4 h-4 accent-[#1D6FD8]"
+          />
+          <span>Fullscreen (auto-hide status bar)</span>
+        </label>
+      </div>
+
+      {/* HTML source box */}
+      <div className="space-y-1">
+        <div className="flex items-center justify-between text-[12px]">
+          <span className="font-semibold text-slate-600 dark:text-slate-300">
+            HTML Source ({htmlFileName})
+          </span>
+          <span className="font-mono text-slate-400">{formatBytes(htmlContent.length)}</span>
+        </div>
+        <textarea
+          value={htmlContent}
+          onChange={(e) => setHtmlContent(e.target.value)}
+          rows={7}
+          spellCheck={false}
+          className="w-full p-3 rounded-xl font-mono text-[12px] bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+        />
+      </div>
+
+      <button
+        type="button"
+        disabled={building}
+        onClick={handleGenerate}
+        className="w-full sm:w-auto px-6 min-h-[44px] rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[13.5px] font-semibold disabled:opacity-50 inline-flex items-center justify-center gap-2"
+      >
+        <Package className="w-4 h-4" />
+        <span>{building ? 'Generating Project…' : 'Build APK Project (.zip)'}</span>
+      </button>
+
+      {outBlob && (
+        <div className="p-4 rounded-xl bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-500/25 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="text-[12.5px] font-mono tabular-nums text-emerald-800 dark:text-emerald-200 truncate">
+            {outName} · {formatBytes(outBlob.size)}
+          </div>
+          <div className="flex gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => onSave(outName, outBlob)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 text-white text-[12.5px] font-semibold hover:bg-emerald-700"
+            >
+              <Save className="w-3.5 h-3.5" />
+              <span>Save to Storage</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => triggerBlobDownload(outBlob, outName)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[12.5px] font-medium text-slate-800 dark:text-slate-200"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Download</span>
             </button>
           </div>
         </div>

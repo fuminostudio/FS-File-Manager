@@ -14,7 +14,12 @@ import {
 import { FileNode } from '../types/fs';
 import { getBlob } from '../db/storage';
 import { detectCategory, getExtension } from '../utils/format';
-import { getNativeMediaUrl, getNativeVideoThumbUrl, readNativeFileBlob } from '../utils/nativeFs';
+import {
+  getNativeApkIconUrl,
+  getNativeMediaUrl,
+  getNativeVideoThumbUrl,
+  readNativeFileBlob,
+} from '../utils/nativeFs';
 
 const webVideoThumbCache = new Map<string, string>();
 const webVideoThumbPending = new Map<string, Promise<string | null>>();
@@ -138,6 +143,23 @@ function useVideoThumbnail(node: FileNode | null): string | null {
   return thumbUrl;
 }
 
+function useApkIcon(node: FileNode | null): string | null {
+  const [iconUrl, setIconUrl] = useState<string | null>(() => {
+    if (!node || !node.nativePath) return null;
+    return getNativeApkIconUrl(node.nativePath);
+  });
+
+  useEffect(() => {
+    if (!node || !node.nativePath) {
+      setIconUrl(null);
+      return;
+    }
+    setIconUrl(getNativeApkIconUrl(node.nativePath));
+  }, [node?.id, node?.nativePath]);
+
+  return iconUrl;
+}
+
 /** Hook that resolves a display URL for image/media nodes (bundled previewUrl, IndexedDB blob, or real Android file). */
 export function useNodePreviewUrl(node: FileNode | null, maxNativeBytes = 4 * 1024 * 1024): string | null {
   const [url, setUrl] = useState<string | null>(node?.previewUrl || null);
@@ -232,9 +254,9 @@ interface FileIconProps {
 }
 
 const SIZE_CLASSES = {
-  sm: { box: 'w-8 h-8', icon: 'w-6 h-6', folder: 'w-8 h-8' },
-  md: { box: 'w-10 h-10', icon: 'w-7 h-7', folder: 'w-10 h-10' },
-  lg: { box: 'w-full h-14 sm:h-24', icon: 'w-10 h-10 sm:w-12 sm:h-12', folder: 'w-12 h-12 sm:w-16 sm:h-16' },
+  sm: { box: 'w-9 h-9', icon: 'w-6 h-6', folder: 'w-9 h-9' },
+  md: { box: 'w-12 h-12', icon: 'w-7 h-7', folder: 'w-12 h-12' },
+  lg: { box: 'w-full h-16 sm:h-24', icon: 'w-10 h-10 sm:w-12 sm:h-12', folder: 'w-16 h-16 sm:w-20 sm:h-20' },
 };
 
 export const FileIcon: React.FC<FileIconProps> = ({
@@ -251,10 +273,13 @@ export const FileIcon: React.FC<FileIconProps> = ({
   const videoThumbUrl = useVideoThumbnail(
     showThumbnail && node.kind === 'file' && category === 'videos' ? node : null
   );
+  const apkIconUrl = useApkIcon(
+    showThumbnail && node.kind === 'file' && category === 'apks' ? node : null
+  );
 
   useEffect(() => {
     setImgFailed(false);
-  }, [previewUrl, videoThumbUrl]);
+  }, [previewUrl, videoThumbUrl, apkIconUrl]);
 
   const cls = SIZE_CLASSES[size];
 
@@ -312,6 +337,25 @@ export const FileIcon: React.FC<FileIconProps> = ({
             />
           </span>
         </span>
+      </div>
+    );
+  }
+
+  if (showThumbnail && category === 'apks' && apkIconUrl && !imgFailed) {
+    return (
+      <div
+        className={`${
+          size === 'lg' ? 'w-14 h-14 sm:w-16 sm:h-16 rounded-2xl' : size === 'sm' ? 'w-8 h-8 rounded-lg' : 'w-10 h-10 rounded-xl'
+        } overflow-hidden shrink-0 bg-emerald-50 dark:bg-emerald-500/10 flex items-center justify-center`}
+      >
+        <img
+          src={apkIconUrl}
+          alt={node.name}
+          loading="lazy"
+          decoding="async"
+          onError={() => setImgFailed(true)}
+          className="w-full h-full object-contain"
+        />
       </div>
     );
   }

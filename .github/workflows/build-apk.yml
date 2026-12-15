@@ -51,6 +51,12 @@ jobs:
           restore-keys: |
             gradle-android-${{ runner.os }}-
 
+      - name: Cache Android debug keystore (keeps APK signature consistent for in-place updates)
+        uses: actions/cache@v5
+        with:
+          path: ~/.android/debug.keystore
+          key: fsfm-debug-keystore-v1
+
       - name: Configure Gradle Maven Central mirror
         run: |
           mkdir -p ~/.gradle/init.d
@@ -175,7 +181,8 @@ jobs:
             Automated Android APK build for **FS File Manager** (`com.fuminostudio.filemanager`).
             - Version: `${{ steps.version.outputs.tag }}`
             - Build Code: `${{ steps.version.outputs.version_code }}`
-            - Install: Download the `.apk` file below on your Android device and open it to install.
+            - Install: Download the `.apk` file below on your Android device and open it to update in place.
+            - Note: The debug keystore is cached between builds so updates install over the previous version without uninstalling. For permanent signing across cache resets, add `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` repository secrets and install the `-release.apk`.
           files: FS-File-Manager-${{ steps.version.outputs.tag }}*.apk
           draft: false
           prerelease: false

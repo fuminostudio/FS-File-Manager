@@ -16,6 +16,7 @@ import {
   Music,
   Package,
   PieChart,
+  Pin,
   Shield,
   ShieldCheck,
   Smartphone,
@@ -25,7 +26,7 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import { NavSection, StorageVolumeInfo } from '../types/fs';
+import { NavSection, PinnedFolder, StorageVolumeInfo } from '../types/fs';
 import { formatBytes } from '../utils/format';
 
 interface SidebarProps {
@@ -48,6 +49,9 @@ interface SidebarProps {
   onToggleTheme: () => void;
   showHidden: boolean;
   onToggleShowHidden: () => void;
+  pinnedFolders?: PinnedFolder[];
+  onOpenPinnedFolder?: (pin: PinnedFolder) => void;
+  onUnpinFolder?: (pinId: string) => void;
   onOpenLocalFolder: () => void;
   onOpenPermissions: () => void;
   permissionStatus: 'undecided' | 'granted' | 'denied';
@@ -65,6 +69,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onToggleTheme,
   showHidden,
   onToggleShowHidden,
+  pinnedFolders = [],
+  onOpenPinnedFolder,
+  onUnpinFolder,
   onOpenLocalFolder,
   onOpenPermissions,
   permissionStatus,
@@ -186,6 +193,50 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <span>Open Local Folder</span>
           </button>
         </div>
+
+        {pinnedFolders.length > 0 && onOpenPinnedFolder && (
+          <>
+            <div className="border-t border-slate-100 dark:border-slate-800/90" />
+            <div className="space-y-0.5">
+              <div className="px-3.5 pt-0.5 pb-1 text-[11.5px] font-semibold text-blue-600 dark:text-blue-400">
+                Pinned
+              </div>
+              {pinnedFolders.map((pin) => (
+                <div
+                  key={pin.id}
+                  className="group flex items-center gap-1 pr-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800/80 transition-colors"
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onOpenPinnedFolder(pin);
+                      onCloseMobile();
+                    }}
+                    title={pin.nativePath || pin.name}
+                    className="flex-1 min-w-0 flex items-center gap-3 px-3.5 py-2 text-[13.5px] font-medium text-slate-700 dark:text-slate-300 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 rounded-lg"
+                  >
+                    <Pin className="w-[16px] h-[16px] shrink-0 text-amber-500 fill-amber-400/30" />
+                    <span className="truncate">{pin.name}</span>
+                  </button>
+                  {onUnpinFolder && (
+                    <button
+                      type="button"
+                      aria-label={`Unpin ${pin.name}`}
+                      title={`Unpin ${pin.name}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onUnpinFolder(pin.id);
+                      }}
+                      className="p-1.5 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-700/70 shrink-0"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </>
+        )}
 
         <div className="border-t border-slate-100 dark:border-slate-800/90" />
 

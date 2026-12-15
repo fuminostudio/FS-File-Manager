@@ -35,6 +35,12 @@ export interface NativePermissionBridge {
   openAppInfo?: (packageName: string) => string;
   uninstallApp?: (packageName: string) => string;
   backupAppApk?: (packageName: string) => string;
+  setImmersiveFullscreen?: (enabled: boolean) => void;
+  isZipArchive?: (filePath: string) => boolean;
+  readZipEntryText?: (zipPath: string, entryName: string, maxBytes: number) => string;
+  extractZipEntryToCache?: (zipPath: string, entryName: string) => string;
+  analyzeFolder?: (dirPath: string) => string;
+  shareFiles?: (pathsJson: string) => string;
 }
 
 declare global {
@@ -53,6 +59,25 @@ export interface NativeDirEntry {
   readable?: boolean;
   itemCount?: number;
   visibleItemCount?: number;
+  isZipLike?: boolean;
+}
+
+export interface FolderAnalyzeEntry {
+  name: string;
+  path: string;
+  isDirectory: boolean;
+  size: number;
+  category: FileCategory;
+  modifiedAt: number;
+}
+
+export interface FolderAnalyzeResult {
+  ok: boolean;
+  totalBytes: number;
+  fileCount: number;
+  folderCount: number;
+  items: FolderAnalyzeEntry[];
+  error?: string;
 }
 
 export interface InstalledAppInfo {
@@ -271,6 +296,13 @@ export function openNativeFileExternally(filePath: string, mimeType: string): Na
   return parseResult(window.FSNativeBridge?.openFileExternally?.(filePath, mimeType || '*/*'));
 }
 
+export function shareNativeFiles(paths: string[]): NativeResult {
+  if (!window.FSNativeBridge?.shareFiles) {
+    return { ok: false, error: 'Native share unavailable' };
+  }
+  return parseResult(window.FSNativeBridge.shareFiles(JSON.stringify(paths)));
+}
+
 export function scanNativeCategory(
   category: FileCategory | 'recent',
   maxResults = 200
@@ -306,6 +338,103 @@ export function getNativeAppIconUrl(packageName: string): string | null {
   return `${info.baseUrl}/app-icon?token=${encodeURIComponent(info.token)}&pkg=${encodeURIComponent(
     packageName
   )}`;
+}
+
+export function getNativeApkIconUrl(filePath: string): string | null {
+  if (!window.FSNativeBridge?.getMediaServerInfo) return null;
+  const info = parseResult(window.FSNativeBridge.getMediaServerInfo());
+  if (!info.ok || !info.baseUrl || !info.token) return null;
+  return `${info.baseUrl}/apk-icon?token=${encodeURIComponent(info.token)}&path=${encodeURIComponent(
+    filePath
+  )}`;
+}
+
+export function setNativeImmersiveFullscreen(enabled: boolean): void {
+  try {
+    window.FSNativeBridge?.setImmersiveFullscreen?.(enabled);
+  } catch {
+    // ignore
+  }
+}
+
+export function isNativeZipArchive(filePath: string): boolean {
+  try {
+    return Boolean(window.FSNativeBridge?.isZipArchive?.(filePath));
+  } catch {
+    return false;
+  }
+}
+
+export function readNativeZipEntryText(
+  zipPath: string,
+  entryName: string,
+  maxBytes = 2 * 1024 * 1024
+): { ok: boolean; content: string; truncated?: boolean; error?: string } {
+  const res = parseResult(window.FSNativeBridge?.readZipEntryText?.(zipPath, entryName, maxBytes));
+  return {
+    ok: res.ok,
+    content: typeof res.content === 'string' ? res.content : '',
+    truncated: res.truncated,
+    error: res.error,
+  };
+}
+
+export function extractNativeZipEntryToCache(
+  zipPath: string,
+  entryName: string
+): { ok: boolean; path?: string; error?: string } {
+  const res = parseResult(window.FSNativeBridge?.extractZipEntryToCache?.(zipPath, entryName));
+  return { ok: res.ok, path: res.path, error: res.error };
+}
+
+export function analyzeNativeFolder(dirPath: string): FolderAnalyzeResult {
+  const raw = window.FSNativeBridge?.analyzeFolder?.(dirPath);
+  if (!raw) {
+    return { ok: false, totalBytes: 0, fileCount: 0, folderCount: 0, items: [], error: 'Bridge unavailable' };
+  }
+  try {
+    const parsed = JSON.parse(raw) as {
+      ok: boolean;
+      totalBytes?: number;
+      fileCount?: number;
+      folderCount?: number;
+      items?: Array<{
+        name: string;
+        path: string;
+        isDirectory: boolean;
+        size: number;
+        modifiedAt: number;
+      }>;
+      error?: string;
+    };
+    if (!parsed.ok) {
+      return {
+        ok: false,
+        totalBytes: 0,
+        fileCount: 0,
+        folderCount: 0,
+        items: [],
+        error: parsed.error || 'Scan failed',
+      };
+    }
+    const items: FolderAnalyzeEntry[] = (Array.isArray(parsed.items) ? parsed.items : []).map((it) => ({
+      name: it.name,
+      path: it.path,
+      isDirectory: Boolean(it.isDirectory),
+      size: Number(it.size) || 0,
+      modifiedAt: Number(it.modifiedAt) || 0,
+      category: it.isDirectory ? 'other' : detectCategory(it.name, inferMimeType(it.name)),
+    }));
+    return {
+      ok: true,
+      totalBytes: Number(parsed.totalBytes) || 0,
+      fileCount: Number(parsed.fileCount) || 0,
+      folderCount: Number(parsed.folderCount) || 0,
+      items,
+    };
+  } catch {
+    return { ok: false, totalBytes: 0, fileCount: 0, folderCount: 0, items: [], error: 'Parse error' };
+  }
 }
 
 export function listNativeInstalledApps(): {
@@ -408,5 +537,6 @@ export function entryToFileNode(
     itemCount: typeof entry.itemCount === 'number' ? entry.itemCount : undefined,
     visibleItemCount:
       typeof entry.visibleItemCount === 'number' ? entry.visibleItemCount : undefined,
+    isZipLike: Boolean(entry.isZipLike),
   };
 }

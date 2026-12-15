@@ -169,7 +169,7 @@ if (fs.existsSync(resDir) && fs.existsSync(assetsSrcDir)) {
   fs.mkdirSync(valuesDir, { recursive: true });
   fs.writeFileSync(
     path.join(valuesDir, 'ic_launcher_background.xml'),
-    `<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#1D6FD8</color>\n</resources>\n`,
+    `<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#FFFFFF</color>\n    <color name="launch_screen_background">#1D6FD8</color>\n</resources>\n`,
     'utf8'
   );
   const srcSplash = path.join(assetsSrcDir, 'drawable', 'splash.jpg');
@@ -181,7 +181,7 @@ if (fs.existsSync(resDir) && fs.existsSync(assetsSrcDir)) {
     fs.mkdirSync(dstDrawable, { recursive: true });
     fs.writeFileSync(
       path.join(dstDrawable, 'launch_screen.xml'),
-      `<?xml version="1.0" encoding="utf-8"?>\n<layer-list xmlns:android="http://schemas.android.com/apk/res/android">\n    <item android:drawable="@color/ic_launcher_background" />\n    <item>\n        <bitmap android:gravity="fill" android:src="@drawable/splash_screen" />\n    </item>\n</layer-list>\n`,
+      `<?xml version="1.0" encoding="utf-8"?>\n<layer-list xmlns:android="http://schemas.android.com/apk/res/android">\n    <item android:drawable="@color/launch_screen_background" />\n    <item>\n        <bitmap android:gravity="fill" android:src="@drawable/splash_screen" />\n    </item>\n</layer-list>\n`,
       'utf8'
     );
     // Also replace legacy drawable/splash.png references cleanly if Capacitor generates them
@@ -271,7 +271,10 @@ import androidx.activity.OnBackPressedCallback;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
+import android.view.WindowManager;
 import com.getcapacitor.BridgeActivity;
 import java.io.BufferedOutputStream;
 import java.io.BufferedReader;
@@ -627,6 +630,11 @@ public class MainActivity extends BridgeActivity {
                     return;
                 }
 
+                if ("/apk-icon".equals(route)) {
+                    serveApkIcon(out, q.get("path"), "HEAD".equalsIgnoreCase(method));
+                    return;
+                }
+
                 if (!"/media".equals(route)) {
                     writeSimpleResponse(out, 404, "Not Found", "Not Found");
                     return;
@@ -820,6 +828,63 @@ public class MainActivity extends BridgeActivity {
             }
             serveBytes(out, "image/png", baos.toByteArray(), headOnly);
         }
+
+        private void serveApkIcon(OutputStream out, String filePath, boolean headOnly) throws IOException {
+            if (filePath == null || filePath.isEmpty()) {
+                writeSimpleResponse(out, 400, "Bad Request", "Missing path");
+                return;
+            }
+            File file = new File(filePath);
+            if (!isAllowedPath(file) || !file.exists() || !file.isFile()) {
+                writeSimpleResponse(out, 404, "Not Found", "APK not found");
+                return;
+            }
+            File cacheDir = new File(getCacheDir(), "apk_icons");
+            if (!cacheDir.exists()) cacheDir.mkdirs();
+            String cacheKey = Integer.toHexString((file.getAbsolutePath() + ":" + file.lastModified() + ":" + file.length()).hashCode()) + "_" + file.length() + ".png";
+            File cached = new File(cacheDir, cacheKey);
+            if (!cached.exists()) {
+                try {
+                    PackageManager pm = getPackageManager();
+                    PackageInfo pi = pm.getPackageArchiveInfo(file.getAbsolutePath(), 0);
+                    if (pi == null || pi.applicationInfo == null) {
+                        writeSimpleResponse(out, 404, "Not Found", "Invalid APK");
+                        return;
+                    }
+                    pi.applicationInfo.sourceDir = file.getAbsolutePath();
+                    pi.applicationInfo.publicSourceDir = file.getAbsolutePath();
+                    Drawable icon = pi.applicationInfo.loadIcon(pm);
+                    if (icon == null) {
+                        writeSimpleResponse(out, 404, "Not Found", "No icon");
+                        return;
+                    }
+                    int size = 96;
+                    Bitmap bmp;
+                    if (icon instanceof BitmapDrawable && ((BitmapDrawable) icon).getBitmap() != null) {
+                        bmp = Bitmap.createScaledBitmap(((BitmapDrawable) icon).getBitmap(), size, size, true);
+                    } else {
+                        bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+                        Canvas canvas = new Canvas(bmp);
+                        icon.setBounds(0, 0, size, size);
+                        icon.draw(canvas);
+                    }
+                    try (FileOutputStream fos = new FileOutputStream(cached)) {
+                        bmp.compress(Bitmap.CompressFormat.PNG, 90, fos);
+                    }
+                    bmp.recycle();
+                } catch (Exception e) {
+                    writeSimpleResponse(out, 404, "Not Found", "APK icon unavailable");
+                    return;
+                }
+            }
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            try (FileInputStream fis = new FileInputStream(cached)) {
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = fis.read(buf)) > 0) baos.write(buf, 0, n);
+            }
+            serveBytes(out, "image/png", baos.toByteArray(), headOnly);
+        }
     }
 
     private boolean checkStorageGranted() {
@@ -865,10 +930,56 @@ public class MainActivity extends BridgeActivity {
             if (canonical.equals("/storage") || canonical.startsWith("/storage/")) {
                 return true;
             }
+            String cacheCanon = getCacheDir().getCanonicalPath();
+            if (canonical.equals(cacheCanon) || canonical.startsWith(cacheCanon + File.separator)) {
+                return true;
+            }
         } catch (IOException ignored) {
             return false;
         }
         return false;
+    }
+
+    private boolean isZipMagic(File f) {
+        if (f == null || !f.isFile() || f.length() < 22) return false;
+        try (FileInputStream fis = new FileInputStream(f)) {
+            byte[] h = new byte[4];
+            if (fis.read(h) != 4) return false;
+            return h[0] == 0x50 && h[1] == 0x4B &&
+                ((h[2] == 0x03 && h[3] == 0x04) ||
+                 (h[2] == 0x05 && h[3] == 0x06) ||
+                 (h[2] == 0x07 && h[3] == 0x08));
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static final Set<String> KNOWN_ZIP_EXTS = new HashSet<>(Arrays.asList(
+        "zip","zipx","apk","xapk","apkm","jar","war","ear","aar","ipa","crx","xpi",
+        "docx","xlsx","pptx","odt","ods","odp","epub","cbz","kmz","whl","egg","nupkg",
+        "mcpack","mcaddon","mcworld","mctemplate","pk3","pk4","unitypackage","theme"
+    ));
+
+    private long[] countDirStats(File dir, int depth) {
+        long bytes = 0L;
+        long filesCount = 0L;
+        long foldersCount = 0L;
+        if (dir == null || depth > 12) return new long[]{0L, 0L, 0L};
+        File[] children = dir.listFiles();
+        if (children == null) return new long[]{0L, 0L, 0L};
+        for (File c : children) {
+            if (c.isDirectory()) {
+                foldersCount++;
+                long[] sub = countDirStats(c, depth + 1);
+                bytes += sub[0];
+                filesCount += sub[1];
+                foldersCount += sub[2];
+            } else {
+                filesCount++;
+                bytes += c.length();
+            }
+        }
+        return new long[]{bytes, filesCount, foldersCount};
     }
 
     private String sanitizeName(String raw) {
@@ -1115,6 +1226,11 @@ public class MainActivity extends BridgeActivity {
                             }
                             item.put("itemCount", childNames.length);
                             item.put("visibleItemCount", vis);
+                        }
+                    } else {
+                        String ext = detectExt(f.getName());
+                        if (KNOWN_ZIP_EXTS.contains(ext) || (!ext.equals("mp4") && !ext.equals("mkv") && !ext.equals("jpg") && !ext.equals("jpeg") && !ext.equals("png") && !ext.equals("webp") && !ext.equals("gif") && !ext.equals("mp3") && !ext.equals("wav") && !ext.equals("flac") && !ext.equals("pdf") && !ext.equals("txt") && !ext.equals("json") && !ext.equals("html") && f.length() >= 22 && isZipMagic(f))) {
+                            item.put("isZipLike", true);
                         }
                     }
                     items.put(item);
@@ -1417,7 +1533,7 @@ public class MainActivity extends BridgeActivity {
                 try (ZipFile zip = new ZipFile(f)) {
                     Enumeration<? extends ZipEntry> entries = zip.entries();
                     int count = 0;
-                    while (entries.hasMoreElements() && count < 1000) {
+                    while (entries.hasMoreElements() && count < 5000) {
                         ZipEntry entry = entries.nextElement();
                         JSONObject obj = new JSONObject();
                         obj.put("name", entry.getName());
@@ -1429,6 +1545,149 @@ public class MainActivity extends BridgeActivity {
                     }
                 }
                 JSONObject res = new JSONObject();
+                res.put("items", items);
+                return jsonOk(res);
+            } catch (Exception e) {
+                return jsonErr(e.getMessage());
+            }
+        }
+
+        @JavascriptInterface
+        public boolean isZipArchive(String filePath) {
+            try {
+                File f = new File(filePath);
+                if (!isAllowedPath(f) || !f.isFile()) return false;
+                return isZipMagic(f);
+            } catch (Exception ignored) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public String readZipEntryText(String zipPath, String entryName, int maxBytes) {
+            try {
+                File f = new File(zipPath);
+                if (!isAllowedPath(f) || !f.isFile()) return jsonErr("Archive not found");
+                int limit = maxBytes > 0 ? maxBytes : 2 * 1024 * 1024;
+                try (ZipFile zip = new ZipFile(f)) {
+                    ZipEntry entry = zip.getEntry(entryName);
+                    if (entry == null || entry.isDirectory()) return jsonErr("Entry not found");
+                    ByteArrayOutputStream out = new ByteArrayOutputStream();
+                    boolean truncated = false;
+                    try (InputStream in = zip.getInputStream(entry)) {
+                        byte[] buf = new byte[8192];
+                        int total = 0;
+                        int n;
+                        while ((n = in.read(buf)) > 0) {
+                            if (total + n > limit) {
+                                out.write(buf, 0, limit - total);
+                                truncated = true;
+                                break;
+                            }
+                            out.write(buf, 0, n);
+                            total += n;
+                        }
+                    }
+                    JSONObject res = new JSONObject();
+                    res.put("content", out.toString(StandardCharsets.UTF_8.name()));
+                    res.put("truncated", truncated);
+                    return jsonOk(res);
+                }
+            } catch (Exception e) {
+                return jsonErr(e.getMessage());
+            }
+        }
+
+        @JavascriptInterface
+        public String extractZipEntryToCache(String zipPath, String entryName) {
+            try {
+                File zipFile = new File(zipPath);
+                if (!isAllowedPath(zipFile) || !zipFile.isFile()) return jsonErr("Archive not found");
+                File outDir = new File(getCacheDir(), "zip_preview");
+                if (!outDir.exists()) outDir.mkdirs();
+                String baseName = entryName;
+                int slash = baseName.lastIndexOf('/');
+                if (slash >= 0) baseName = baseName.substring(slash + 1);
+                String safeName = sanitizeName(baseName);
+                if (safeName.isEmpty()) safeName = "entry";
+                String prefix = Integer.toHexString((zipPath + "::" + entryName).hashCode());
+                File target = new File(outDir, prefix + "_" + safeName);
+                try (ZipFile zip = new ZipFile(zipFile)) {
+                    ZipEntry entry = zip.getEntry(entryName);
+                    if (entry == null || entry.isDirectory()) return jsonErr("Entry not found");
+                    try (InputStream in = zip.getInputStream(entry);
+                         FileOutputStream out = new FileOutputStream(target)) {
+                        byte[] buf = new byte[32 * 1024];
+                        int n;
+                        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    }
+                }
+                JSONObject res = new JSONObject();
+                res.put("path", target.getAbsolutePath());
+                return jsonOk(res);
+            } catch (Exception e) {
+                return jsonErr(e.getMessage());
+            }
+        }
+
+        @JavascriptInterface
+        public void setImmersiveFullscreen(boolean enabled) {
+            runOnUiThread(() -> {
+                if (getWindow() == null) return;
+                WindowInsetsControllerCompat controller =
+                    WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+                if (enabled) {
+                    getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+                    controller.setSystemBarsBehavior(
+                        WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    );
+                    controller.hide(WindowInsetsCompat.Type.statusBars());
+                } else {
+                    getWindow().clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+                    controller.show(WindowInsetsCompat.Type.statusBars());
+                    getWindow().setStatusBarColor(Color.parseColor("#1D6FD8"));
+                    controller.setAppearanceLightStatusBars(false);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public String analyzeFolder(String dirPath) {
+            try {
+                File dir = new File(dirPath);
+                if (!isAllowedPath(dir) || !dir.isDirectory()) return jsonErr("Folder not found");
+                File[] children = dir.listFiles();
+                if (children == null) return jsonErr("Cannot read folder");
+                JSONArray items = new JSONArray();
+                long totalBytes = 0L;
+                long fileCount = 0L;
+                long folderCount = 0L;
+                for (File f : children) {
+                    boolean isDir = f.isDirectory();
+                    long sz;
+                    if (isDir) {
+                        folderCount++;
+                        long[] sub = countDirStats(f, 1);
+                        sz = sub[0];
+                        fileCount += sub[1];
+                        folderCount += sub[2];
+                    } else {
+                        fileCount++;
+                        sz = f.length();
+                    }
+                    totalBytes += sz;
+                    JSONObject obj = new JSONObject();
+                    obj.put("name", f.getName());
+                    obj.put("path", f.getAbsolutePath());
+                    obj.put("isDirectory", isDir);
+                    obj.put("size", sz);
+                    obj.put("modifiedAt", f.lastModified());
+                    items.put(obj);
+                }
+                JSONObject res = new JSONObject();
+                res.put("totalBytes", totalBytes);
+                res.put("fileCount", fileCount);
+                res.put("folderCount", folderCount);
                 res.put("items", items);
                 return jsonOk(res);
             } catch (Exception e) {
@@ -1746,6 +2005,61 @@ public class MainActivity extends BridgeActivity {
                 JSONObject res = new JSONObject();
                 res.put("path", dest.getAbsolutePath());
                 return jsonOk(res);
+            } catch (Exception e) {
+                return jsonErr(e.getMessage());
+            }
+        }
+        @JavascriptInterface
+        public String shareFiles(String pathsJson) {
+            try {
+                if (pathsJson == null || pathsJson.trim().isEmpty()) {
+                    return jsonErr("No files selected");
+                }
+                JSONArray arr = new JSONArray(pathsJson);
+                ArrayList<Uri> uris = new ArrayList<>();
+                String singleMime = null;
+                boolean mixedTypes = false;
+                for (int i = 0; i < arr.length(); i++) {
+                    String p = arr.optString(i, "");
+                    if (p.isEmpty()) continue;
+                    File f = new File(p);
+                    if (!isAllowedPath(f) || !f.exists() || f.isDirectory()) continue;
+                    Uri uri = FileProvider.getUriForFile(
+                        MainActivity.this,
+                        getPackageName() + ".fileprovider",
+                        f
+                    );
+                    uris.add(uri);
+                    String m = guessMimeType(f.getName());
+                    if (singleMime == null) {
+                        singleMime = m;
+                    } else if (!singleMime.equals(m)) {
+                        mixedTypes = true;
+                    }
+                }
+                if (uris.isEmpty()) {
+                    return jsonErr("Select files to share (or zip a folder first)");
+                }
+                String shareMime = (mixedTypes || singleMime == null || singleMime.isEmpty()) ? "*/*" : singleMime;
+                final Intent intent;
+                if (uris.size() == 1) {
+                    intent = new Intent(Intent.ACTION_SEND);
+                    intent.setType(shareMime);
+                    intent.putExtra(Intent.EXTRA_STREAM, uris.get(0));
+                } else {
+                    intent = new Intent(Intent.ACTION_SEND_MULTIPLE);
+                    intent.setType(shareMime);
+                    intent.putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris);
+                }
+                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                runOnUiThread(() -> {
+                    try {
+                        Intent chooser = Intent.createChooser(intent, uris.size() == 1 ? "Share file" : "Share files");
+                        chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(chooser);
+                    } catch (Exception ignored) {}
+                });
+                return jsonOk(new JSONObject());
             } catch (Exception e) {
                 return jsonErr(e.getMessage());
             }

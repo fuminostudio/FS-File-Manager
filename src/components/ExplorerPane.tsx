@@ -15,11 +15,14 @@ import {
   FolderPlus,
   Info,
   MoreVertical,
+  PieChart,
+  Pin,
+  PinOff,
   RotateCcw,
   Scissors,
   Search,
+  Share2,
   ShieldAlert,
-  SlidersHorizontal,
   Star,
   Trash2,
   Upload,
@@ -42,6 +45,7 @@ import {
   formatDateShort,
   getExtension,
   isHiddenFile,
+  isKnownZipExtension,
 } from '../utils/format';
 import { FileIcon } from './FileIcon';
 
@@ -92,7 +96,11 @@ interface ExplorerPaneProps {
   onExternalFilesDrop: (files: FileList, targetFolderId: string) => void;
   onTriggerNewFolder: (targetFolderId: string) => void;
   onSortChange: (key: SortKey) => void;
-  onOpenViewOptions?: () => void;
+  onAnalyzeFolder?: () => void;
+  onOpenAsZip?: (node: FileNode) => void;
+  pinnedFolderIds?: Set<string>;
+  onTogglePinFolder?: (node: FileNode) => void;
+  onShare?: (ids: string[]) => void;
   searchQuery: string;
   onSearchChange?: (q: string) => void;
   compact?: boolean;
@@ -145,7 +153,11 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
   onMoveDrop,
   onExternalFilesDrop,
   onTriggerNewFolder,
-  onOpenViewOptions,
+  onAnalyzeFolder,
+  onOpenAsZip,
+  pinnedFolderIds,
+  onTogglePinFolder,
+  onShare,
   searchQuery,
   onSearchChange,
   compact = false,
@@ -159,7 +171,38 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
   const [contextMenu, setContextMenu] = useState<MenuPos | null>(null);
   const [paneSearch, setPaneSearch] = useState('');
   const [visibleLimit, setVisibleLimit] = useState(80);
+  const [touchDragGhost, setTouchDragGhost] = useState<{
+    ids: string[];
+    label: string;
+    x: number;
+    y: number;
+  } | null>(null);
   const dragCounter = useRef(0);
+  const suppressClickRef = useRef(false);
+  const lastTouchTimeRef = useRef(0);
+  const lastGestureEndRef = useRef(0);
+  const isTouchDevice = useMemo(() => {
+    if (typeof window === 'undefined') return false;
+    return (
+      window.matchMedia?.('(pointer: coarse)').matches ||
+      navigator.maxTouchPoints > 0
+    );
+  }, []);
+  const touchStateRef = useRef<{
+    item: FileNode;
+    startX: number;
+    startY: number;
+    curX: number;
+    curY: number;
+    dragOriginX: number;
+    dragOriginY: number;
+    timer: number | null;
+    longPressed: boolean;
+    selectedAt: number;
+    dragging: boolean;
+    dragIds: string[];
+    lastTargetId: string | null;
+  } | null>(null);
 
   const effectiveQuery = (onSearchChange ? searchQuery : paneSearch).trim().toLowerCase();
 
@@ -280,6 +323,11 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
 
     return [...list].sort((a, b) => {
       if (a.kind !== b.kind) return a.kind === 'folder' ? -1 : 1;
+      if (a.kind === 'folder' && b.kind === 'folder') {
+        const aPinned = Boolean(pinnedFolderIds?.has(a.id));
+        const bPinned = Boolean(pinnedFolderIds?.has(b.id));
+        if (aPinned !== bPinned) return aPinned ? -1 : 1;
+      }
       let cmp = 0;
       if (sortKey === 'name') {
         cmp = a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
@@ -292,7 +340,7 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
       }
       return sortDir === 'asc' ? cmp : -cmp;
     });
-  }, [allNodes, context, effectiveQuery, showHidden, sortKey, sortDir]);
+  }, [allNodes, context, effectiveQuery, showHidden, sortKey, sortDir, pinnedFolderIds]);
 
   const visibleFiles = useMemo(() => items.filter((i) => i.kind === 'file'), [items]);
   const displayedItems = useMemo(() => items.slice(0, visibleLimit), [items, visibleLimit]);
@@ -328,6 +376,12 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
   };
 
   const handleRowClick = (node: FileNode, e: React.MouseEvent) => {
+    if (suppressClickRef.current) {
+      suppressClickRef.current = false;
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
     onFocusPane();
     if (e.metaKey || e.ctrlKey || selectedIds.size > 0 || context.mode === 'trash') {
       handleToggleOne(node.id, e);
@@ -336,9 +390,159 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
     onOpenNode(node, visibleFiles);
   };
 
+  // Cleanup any pending long-press timer on unmount
+  useEffect(() => {
+    return () => {
+      if (touchStateRef.current?.timer) {
+        window.clearTimeout(touchStateRef.current.timer);
+      }
+    };
+  }, []);
+
+  // Touch tap-and-hold selects item silently (NO pop / NO menu).
+  // After a 320ms delay, moving finger >18px from selection point pops the drag preview.
+  const handleItemTouchStart = (item: FileNode, e: React.TouchEvent) => {
+    lastTouchTimeRef.current = Date.now();
+    if (context.mode === 'trash' || e.touches.length !== 1) return;
+    // Brief cooldown between consecutive actions so rapid touches don't chain immediately
+    if (Date.now() - lastGestureEndRef.current < 260) return;
+    if (touchStateRef.current?.timer) {
+      window.clearTimeout(touchStateRef.current.timer);
+    }
+    const touch = e.touches[0];
+    const startX = touch.clientX;
+    const startY = touch.clientY;
+    const state = {
+      item,
+      startX,
+      startY,
+      curX: startX,
+      curY: startY,
+      dragOriginX: startX,
+      dragOriginY: startY,
+      timer: null as number | null,
+      longPressed: false,
+      selectedAt: 0,
+      dragging: false,
+      dragIds: [] as string[],
+      lastTargetId: null as string | null,
+    };
+
+    state.timer = window.setTimeout(() => {
+      state.timer = null;
+      state.longPressed = true;
+      state.selectedAt = Date.now();
+      state.dragOriginX = state.curX;
+      state.dragOriginY = state.curY;
+      suppressClickRef.current = true;
+      try {
+        navigator.vibrate?.(16);
+      } catch {
+        // ignore
+      }
+      const next = new Set(selectedIds);
+      next.add(item.id);
+      state.dragIds = Array.from(next);
+      onSelectChange(next);
+    }, 450);
+
+    touchStateRef.current = state;
+  };
+
+  const handleItemTouchMove = (e: React.TouchEvent) => {
+    lastTouchTimeRef.current = Date.now();
+    const st = touchStateRef.current;
+    if (!st || e.touches.length !== 1) return;
+    const touch = e.touches[0];
+    st.curX = touch.clientX;
+    st.curY = touch.clientY;
+
+    // Before long-press completes, moving finger cancels hold so normal scrolling works
+    if (!st.longPressed) {
+      const distFromStart = Math.hypot(touch.clientX - st.startX, touch.clientY - st.startY);
+      if (distFromStart > 12 && st.timer) {
+        window.clearTimeout(st.timer);
+        st.timer = null;
+        touchStateRef.current = null;
+      }
+      return;
+    }
+
+    // Wait for cooldown delay between selecting and popping/dragging so it never pops during hold
+    if (!st.dragging) {
+      const elapsedSinceSelect = Date.now() - st.selectedAt;
+      if (elapsedSinceSelect < 320) {
+        // Keep updating origin while inside the settle delay so minor finger drift doesn't trigger a pop
+        st.dragOriginX = touch.clientX;
+        st.dragOriginY = touch.clientY;
+        return;
+      }
+      const distFromOrigin = Math.hypot(
+        touch.clientX - st.dragOriginX,
+        touch.clientY - st.dragOriginY
+      );
+      if (distFromOrigin > 18) {
+        st.dragging = true;
+        try {
+          navigator.vibrate?.(12);
+        } catch {
+          // ignore
+        }
+      } else {
+        return;
+      }
+    }
+
+    e.preventDefault();
+    const label =
+      st.dragIds.length > 1 ? `${st.dragIds.length} items` : st.item.name;
+    setTouchDragGhost({
+      ids: st.dragIds,
+      label,
+      x: touch.clientX,
+      y: touch.clientY,
+    });
+
+    const el = document.elementFromPoint(touch.clientX, touch.clientY);
+    const folderEl = el?.closest?.('[data-drop-folder-id]') as HTMLElement | null;
+    const targetId = folderEl?.getAttribute('data-drop-folder-id') || null;
+    const validTarget = targetId && !st.dragIds.includes(targetId) ? targetId : null;
+    st.lastTargetId = validTarget;
+    setDropTargetFolderId(validTarget);
+  };
+
+  const handleItemTouchEnd = () => {
+    lastTouchTimeRef.current = Date.now();
+    const st = touchStateRef.current;
+    if (!st) return;
+    if (st.timer) {
+      window.clearTimeout(st.timer);
+      st.timer = null;
+    }
+    const didLongPress = st.longPressed;
+    const didDrag = st.dragging;
+    if (didDrag && st.lastTargetId && st.dragIds.length > 0) {
+      onMoveDrop(st.dragIds, st.lastTargetId);
+    }
+    setTouchDragGhost(null);
+    setDropTargetFolderId(null);
+    touchStateRef.current = null;
+    if (didLongPress || didDrag) {
+      lastGestureEndRef.current = Date.now();
+      window.setTimeout(() => {
+        suppressClickRef.current = false;
+      }, 380);
+    }
+  };
+
   const handleContextMenu = (node: FileNode, e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
+    // Never pop the context menu from a touch long-press (only allow explicit mouse right-click or 3-dot button)
+    const fromButton = e.currentTarget.tagName === 'BUTTON';
+    if (!fromButton && (touchStateRef.current || Date.now() - lastTouchTimeRef.current < 1000)) {
+      return;
+    }
     onFocusPane();
     if (!selectedIds.has(node.id)) {
       onSelectChange(new Set([node.id]));
@@ -592,15 +796,15 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
             </button>
           )}
 
-          {onOpenViewOptions && (
+          {onAnalyzeFolder && context.mode === 'folder' && (
             <button
               type="button"
-              onClick={onOpenViewOptions}
-              title="View and sort options"
-              className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11.5px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 whitespace-nowrap"
+              onClick={onAnalyzeFolder}
+              title="Analyze current folder storage"
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11.5px] font-medium text-[#1D6FD8] dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-500/15 whitespace-nowrap"
             >
-              <SlidersHorizontal className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">View</span>
+              <PieChart className="w-3.5 h-3.5" />
+              <span>Analyze</span>
             </button>
           )}
 
@@ -709,7 +913,8 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
               return (
                 <div
                   key={item.id}
-                  draggable={context.mode !== 'trash'}
+                  data-drop-folder-id={item.kind === 'folder' ? item.id : undefined}
+                  draggable={!isTouchDevice && context.mode !== 'trash'}
                   onDragStart={(e) => handleDragStart(item, e)}
                   onDragOver={(e) => {
                     if (item.kind === 'folder' && context.mode !== 'trash') {
@@ -726,23 +931,30 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
                       handleFolderRowDrop(item, e);
                     }
                   }}
+                  onTouchStart={(e) => handleItemTouchStart(item, e)}
+                  onTouchMove={handleItemTouchMove}
+                  onTouchEnd={handleItemTouchEnd}
+                  onTouchCancel={handleItemTouchEnd}
                   onClick={(e) => handleRowClick(item, e)}
                   onContextMenu={(e) => handleContextMenu(item, e)}
-                  className={`group flex items-center ${rowPad} transition-colors cursor-pointer select-none ${
+                  className={`group flex items-center ${rowPad} transition-colors cursor-pointer no-touch-callout ${
                     isDropHere
                       ? 'bg-blue-50 dark:bg-blue-500/20 ring-1 ring-inset ring-blue-500'
                       : isSelected
                         ? 'bg-blue-50/80 dark:bg-blue-500/12'
                         : 'hover:bg-slate-50 dark:hover:bg-slate-800/45'
-                  } ${isCut ? 'opacity-50' : ''}`}
+                  } ${touchDragGhost?.ids.includes(item.id) ? 'item-drag-source' : ''} ${isCut ? 'opacity-50' : ''}`}
                 >
-                  <div className={itemSize === 'lg' ? 'w-14 shrink-0' : 'shrink-0'}>
+                  <div className={itemSize === 'lg' ? 'w-16 shrink-0 flex items-center justify-center' : 'shrink-0 flex items-center justify-center'}>
                     <FileIcon node={item} size={iconSz} />
                   </div>
 
                   <div className="flex-1 min-w-0">
-                    <div className={`${titleCls} font-medium text-slate-900 dark:text-slate-100 truncate`}>
-                      {item.name}
+                    <div className={`${titleCls} font-medium text-slate-900 dark:text-slate-100 flex items-center gap-1.5 min-w-0`}>
+                      <span className="truncate">{item.name}</span>
+                      {item.kind === 'folder' && pinnedFolderIds?.has(item.id) && (
+                        <Pin className="w-3.5 h-3.5 shrink-0 text-amber-500 fill-amber-400/30" />
+                      )}
                     </div>
                     <div className="mt-0.5 flex items-center gap-1.5 text-[12px] text-slate-500 dark:text-slate-400 font-mono tabular-nums truncate">
                       <span>
@@ -839,7 +1051,8 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
               return (
                 <div
                   key={item.id}
-                  draggable={context.mode !== 'trash'}
+                  data-drop-folder-id={item.kind === 'folder' ? item.id : undefined}
+                  draggable={!isTouchDevice && context.mode !== 'trash'}
                   onDragStart={(e) => handleDragStart(item, e)}
                   onDragOver={(e) => {
                     if (item.kind === 'folder' && context.mode !== 'trash') {
@@ -856,23 +1069,35 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
                       handleFolderRowDrop(item, e);
                     }
                   }}
+                  onTouchStart={(e) => handleItemTouchStart(item, e)}
+                  onTouchMove={handleItemTouchMove}
+                  onTouchEnd={handleItemTouchEnd}
+                  onTouchCancel={handleItemTouchEnd}
                   onClick={(e) => handleRowClick(item, e)}
                   onContextMenu={(e) => handleContextMenu(item, e)}
                   className={`group relative rounded-xl ${
                     itemSize === 'sm' ? 'p-1' : itemSize === 'lg' ? 'p-2 sm:p-3' : 'p-1 sm:p-2'
-                  } transition-colors cursor-pointer select-none flex flex-col items-center text-center border ${
+                  } transition-colors cursor-pointer no-touch-callout flex flex-col items-center text-center border ${
                     isDropHere
                       ? 'border-blue-500 bg-blue-50 dark:bg-blue-500/20'
                       : isSelected
                         ? 'border-blue-500 bg-blue-50/60 dark:bg-blue-500/12'
                         : 'border-transparent hover:bg-slate-50 dark:hover:bg-slate-800/50 hover:border-slate-200 dark:hover:border-slate-700'
-                  } ${isCut ? 'opacity-50' : ''}`}
+                  } ${touchDragGhost?.ids.includes(item.id) ? 'item-drag-source' : ''} ${isCut ? 'opacity-50' : ''}`}
                 >
                   <div className="relative w-full mb-1 sm:mb-2 flex items-center justify-center">
                     <FileIcon
                       node={item}
                       size={itemSize === 'sm' ? 'md' : 'lg'}
                     />
+                    {item.kind === 'folder' && pinnedFolderIds?.has(item.id) && (
+                      <span
+                        title="Pinned"
+                        className="absolute top-0.5 left-0.5 sm:top-1.5 sm:left-1.5 w-4 h-4 rounded-full bg-white/90 dark:bg-slate-900/90 flex items-center justify-center text-amber-500 shadow-xs"
+                      >
+                        <Pin className="w-2.5 h-2.5 fill-amber-400/40" />
+                      </span>
+                    )}
                     <button
                       type="button"
                       aria-label={`Select ${item.name}`}
@@ -926,6 +1151,17 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
               <Upload className="w-4 h-4" />
               <span>Drop to place in {currentFolder?.name || 'this folder'}</span>
             </div>
+          </div>
+        )}
+        {touchDragGhost && (
+          <div
+            style={{
+              left: touchDragGhost.x,
+              top: touchDragGhost.y - 44,
+            }}
+            className="fixed z-[90] drag-pop-active pointer-events-none px-3.5 py-1.5 rounded-full bg-[#1D6FD8] text-white text-[12.5px] font-semibold shadow-xl max-w-[220px] truncate"
+          >
+            Moving {touchDragGhost.label}
           </div>
         )}
       </div>
@@ -1055,6 +1291,41 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
                   />
                   <span>{contextMenu.node.starred ? 'Remove Favorite' : 'Add to Favorites'}</span>
                 </button>
+                {contextMenuIds.length === 1 &&
+                  contextMenu.node.kind === 'folder' &&
+                  onTogglePinFolder && (
+                    <button
+                      onClick={() => {
+                        onTogglePinFolder(contextMenu.node);
+                        setContextMenu(null);
+                      }}
+                      className="w-full px-3.5 py-2 flex items-center gap-2.5 hover:bg-slate-100 dark:hover:bg-slate-800 text-left"
+                    >
+                      {pinnedFolderIds?.has(contextMenu.node.id) ? (
+                        <>
+                          <PinOff className="w-4 h-4 text-amber-500" />
+                          <span>Unpin Folder</span>
+                        </>
+                      ) : (
+                        <>
+                          <Pin className="w-4 h-4 text-slate-400" />
+                          <span>Pin to Sidebar</span>
+                        </>
+                      )}
+                    </button>
+                  )}
+                {onShare && (
+                  <button
+                    onClick={() => {
+                      onShare(contextMenuIds);
+                      setContextMenu(null);
+                    }}
+                    className="w-full px-3.5 py-2 flex items-center gap-2.5 hover:bg-slate-100 dark:hover:bg-slate-800 text-left"
+                  >
+                    <Share2 className="w-4 h-4 text-slate-400" />
+                    <span>Share</span>
+                  </button>
+                )}
                 <button
                   onClick={() => {
                     onCompress(contextMenuIds);
@@ -1066,7 +1337,21 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
                   <span>Compress</span>
                 </button>
                 {contextMenu.node.kind === 'file' &&
-                  getExtension(contextMenu.node.name) === 'zip' &&
+                  onOpenAsZip &&
+                  (contextMenu.node.isZipLike || isKnownZipExtension(contextMenu.node.name)) && (
+                    <button
+                      onClick={() => {
+                        onOpenAsZip(contextMenu.node);
+                        setContextMenu(null);
+                      }}
+                      className="w-full px-3.5 py-2 flex items-center gap-2.5 hover:bg-slate-100 dark:hover:bg-slate-800 text-left"
+                    >
+                      <Archive className="w-4 h-4 text-orange-500" />
+                      <span>Open as Folder (ZIP)</span>
+                    </button>
+                  )}
+                {contextMenu.node.kind === 'file' &&
+                  (getExtension(contextMenu.node.name) === 'zip' || contextMenu.node.isZipLike) &&
                   (contextMenu.node.hasBlob || contextMenu.node.nativePath) && (
                     <button
                       onClick={() => {
