@@ -7,7 +7,6 @@ import {
   Check,
   ChevronRight,
   ClipboardCopy,
-  Download,
   Edit3,
   Eye,
   FolderInput,
@@ -86,7 +85,6 @@ interface ExplorerPaneProps {
   onRename: (node: FileNode) => void;
   onCompress: (ids: string[]) => void;
   onExtract: (node: FileNode) => void;
-  onDownload: (node: FileNode) => void;
   onProperties: (node: FileNode) => void;
   onTrash: (ids: string[]) => void;
   onRestore: (ids: string[]) => void;
@@ -144,7 +142,6 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
   onRename,
   onCompress,
   onExtract,
-  onDownload,
   onProperties,
   onTrash,
   onRestore,
@@ -1364,18 +1361,6 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
                       <span>Extract Here</span>
                     </button>
                   )}
-                {contextMenu.node.kind === 'file' && (
-                  <button
-                    onClick={() => {
-                      onDownload(contextMenu.node);
-                      setContextMenu(null);
-                    }}
-                    className="w-full px-3.5 py-2 flex items-center gap-2.5 hover:bg-slate-100 dark:hover:bg-slate-800 text-left"
-                  >
-                    <Download className="w-4 h-4 text-slate-400" />
-                    <span>Download</span>
-                  </button>
-                )}
                 {contextMenuIds.length === 1 && (
                   <button
                     onClick={() => {

@@ -29,6 +29,8 @@ export const ClipboardDrawer: React.FC<ClipboardDrawerProps> = ({
   onRemoveEntry,
   onClearAll,
 }) => {
+  const touchStartRef = React.useRef<{ x: number; y: number } | null>(null);
+
   if (!open) return null;
 
   return (
@@ -42,6 +44,20 @@ export const ClipboardDrawer: React.FC<ClipboardDrawerProps> = ({
         role="dialog"
         aria-modal="true"
         aria-label="Clipboard"
+        onTouchStart={(e) => {
+          if (e.touches.length === 1) {
+            touchStartRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+          }
+        }}
+        onTouchEnd={(e) => {
+          if (!touchStartRef.current || e.changedTouches.length === 0) return;
+          const dx = e.changedTouches[0].clientX - touchStartRef.current.x;
+          const dy = e.changedTouches[0].clientY - touchStartRef.current.y;
+          touchStartRef.current = null;
+          if (dx > 50 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+            onClose();
+          }
+        }}
         className="relative z-10 h-full w-full max-w-[300px] bg-white dark:bg-[#161B22] border-l border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col select-none"
       >
         {/* Header */}

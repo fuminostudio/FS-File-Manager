@@ -1,16 +1,27 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import JSZip from 'jszip';
 import {
+  AppWindow,
   Archive,
   ClipboardCopy,
-  ClipboardList,
   ClipboardPaste,
+  Clock,
   Columns2,
   Edit3,
+  FileText,
+  Film,
+  FolderDown,
   FolderInput,
   FolderPlus,
+  HardDrive,
+  Home,
+  Image as ImageIcon,
   Info,
+  MemoryStick,
   Menu,
+  Music,
+  Package,
+  PieChart,
   Pin,
   PinOff,
   RotateCcw,
@@ -19,7 +30,9 @@ import {
   Share2,
   ShieldAlert,
   SlidersHorizontal,
+  Star,
   Trash2,
+  Wrench,
   X,
 } from 'lucide-react';
 import {
@@ -279,6 +292,10 @@ export default function App() {
   const [searchExpanded, setSearchExpanded] = useState(false);
   const [zipBrowserNode, setZipBrowserNode] = useState<FileNode | null>(null);
   const [folderAnalyzerOpen, setFolderAnalyzerOpen] = useState(false);
+  const [analyzerInitialTab, setAnalyzerInitialTab] = useState<'all' | 'large' | 'duplicates' | 'categories'>('all');
+  const [analyzerRefreshTick, setAnalyzerRefreshTick] = useState(0);
+  const pickerExtraNodesRef = useRef<FileNode[]>([]);
+  const topSwipeRef = useRef<{ x: number; y: number } | null>(null);
   const zipBackRef = useRef<(() => boolean) | null>(null);
   const previewBackRef = useRef<(() => boolean) | null>(null);
 
@@ -1130,8 +1147,13 @@ export default function App() {
 
   // Move / Copy helpers
   const moveNodesToFolder = useCallback(
-    (ids: string[], targetFolderId: string) => {
-      const target = nodesById[targetFolderId];
+    (ids: string[], targetFolderId: string, extraNodes?: FileNode[]) => {
+      const extraMap = new Map<string, FileNode>();
+      if (extraNodes) {
+        for (const n of extraNodes) extraMap.set(n.id, n);
+      }
+      const getNode = (id: string) => nodesById[id] || extraMap.get(id);
+      const target = getNode(targetFolderId);
       if (!target || target.kind !== 'folder') return;
       const excluded = collectSubtreeIds(ids);
       if (excluded.has(targetFolderId)) {
@@ -1141,21 +1163,29 @@ export default function App() {
 
       if (isNativeMode && target.nativePath) {
         let movedCount = 0;
+        const parentsToRefresh = new Set<string>();
         for (const id of ids) {
-          const src = nodesById[id];
+          const src = getNode(id);
           if (!src?.nativePath) continue;
           const res = moveNativeItem(src.nativePath, target.nativePath);
-          if (res.ok) movedCount++;
-          else if (res.error) showToast(res.error);
+          if (res.ok) {
+            movedCount++;
+            const parentPath = src.parentId
+              ? getNode(src.parentId)?.nativePath
+              : src.nativePath.includes('/')
+                ? src.nativePath.slice(0, src.nativePath.lastIndexOf('/'))
+                : undefined;
+            if (parentPath && parentPath !== target.nativePath) parentsToRefresh.add(parentPath);
+          } else if (res.error) showToast(res.error);
         }
         loadNativeFolder(target.nativePath, target.volumeId);
-        const srcParent = nodesById[ids[0]]?.parentId;
-        if (srcParent && nodesById[srcParent]?.nativePath && srcParent !== targetFolderId) {
-          loadNativeFolder(nodesById[srcParent].nativePath!, nodesById[srcParent].volumeId);
+        for (const p of parentsToRefresh) {
+          loadNativeFolder(p, 'internal');
         }
         setSelectedIds(new Set());
         setClipboard((prev) => (prev?.mode === 'cut' ? null : prev));
         if (movedCount > 0) {
+          setAnalyzerRefreshTick((t) => t + 1);
           showToast(`Moved ${movedCount} ${movedCount === 1 ? 'item' : 'items'} to ${target.name}`);
         }
         return;
@@ -1189,6 +1219,7 @@ export default function App() {
 
       setSelectedIds(new Set());
       setClipboard((prev) => (prev?.mode === 'cut' ? null : prev));
+      setAnalyzerRefreshTick((t) => t + 1);
       showToast(`Moved ${ids.length} ${ids.length === 1 ? 'item' : 'items'} to ${target.name}`);
     },
     [nodes, nodesById, collectSubtreeIds, showToast, isNativeMode, loadNativeFolder]
@@ -1849,63 +1880,28 @@ export default function App() {
     }
   };
 
-  // Download file (or open natively on Android)
-  const handleDownload = async (node: FileNode) => {
-    if (node.kind !== 'file') return;
-    if (node.nativePath) {
-      openNativeFileExternally(node.nativePath, node.mimeType);
-      return;
-    }
-    if (node.hasBlob) {
-      const blob = await getBlob(node.id);
-      if (blob) {
-        triggerDownload(blob, node.name);
-        return;
-      }
-    }
-    if (typeof node.textContent === 'string') {
-      triggerDownload(
-        new Blob([node.textContent], { type: node.mimeType || 'text/plain' }),
-        node.name
-      );
-      return;
-    }
-    if (node.previewUrl) {
-      try {
-        const res = await fetch(node.previewUrl);
-        if (res.ok) {
-          const blob = await res.blob();
-          triggerDownload(blob, node.name);
-          return;
-        }
-      } catch {
-        // fall through
-      }
-    }
-    if (node.isSample && isPdfFile(node)) {
-      triggerDownload(generateSampleManualPdfBlob(), node.name);
-      showToast(`Downloaded "${node.name}"`);
-      return;
-    }
-    triggerDownload(
-      new Blob([`FS File Manager sample file: ${node.name}\n`], { type: 'text/plain' }),
-      node.name
-    );
-    showToast(`Downloaded "${node.name}"`);
-  };
-
   // Move items to Recycle Bin (30-day retention) on web or native Android
-  const executeMoveToRecycleBin = (safeIds: string[]) => {
+  const executeMoveToRecycleBin = (safeIds: string[], extraNodes?: FileNode[]) => {
+    const extraMap = new Map<string, FileNode>();
+    if (extraNodes) {
+      for (const n of extraNodes) extraMap.set(n.id, n);
+    }
+    const getNode = (id: string) => nodesById[id] || extraMap.get(id);
+
     if (isNativeMode) {
       let moved = 0;
       const parentsToRefresh = new Set<string>();
       for (const id of safeIds) {
-        const target = nodesById[id];
+        const target = getNode(id);
         if (!target?.nativePath) continue;
         const res = moveNativeToRecycleBin(target.nativePath);
         if (res.ok) {
           moved++;
-          const parentPath = target.parentId ? nodesById[target.parentId]?.nativePath : null;
+          const parentPath = target.parentId
+            ? getNode(target.parentId)?.nativePath
+            : target.nativePath.includes('/')
+              ? target.nativePath.slice(0, target.nativePath.lastIndexOf('/'))
+              : undefined;
           if (parentPath) parentsToRefresh.add(parentPath);
         } else if (res.error) {
           showToast(res.error);
@@ -1915,6 +1911,7 @@ export default function App() {
       loadNativeRecycleBinItems();
       setSelectedIds(new Set());
       if (moved > 0) {
+        setAnalyzerRefreshTick((t) => t + 1);
         showToast(
           `Moved ${moved} ${moved === 1 ? 'item' : 'items'} to Recycle Bin (kept 30 days)`
         );
@@ -1936,14 +1933,19 @@ export default function App() {
       })
     );
     setSelectedIds(new Set());
+    setAnalyzerRefreshTick((t) => t + 1);
     showToast(
       `Moved ${safeIds.length} ${safeIds.length === 1 ? 'item' : 'items'} to Recycle Bin (kept 30 days)`
     );
   };
 
   // Delete action always opens confirm popup with "Move to Recycle Bin (keep for 30 days)" checkbox
-  const handleTrashNodes = (ids: string[]) => {
-    const safeIds = ids.filter((id) => nodesById[id]?.parentId !== null);
+  const handleTrashNodes = (ids: string[], extraNodes?: FileNode[]) => {
+    const extraMap = new Map<string, FileNode>();
+    if (extraNodes) {
+      for (const n of extraNodes) extraMap.set(n.id, n);
+    }
+    const safeIds = ids.filter((id) => (nodesById[id] || extraMap.get(id))?.parentId !== null);
     if (safeIds.length === 0) return;
     setRecycleChecked(true);
     setConfirmModal({
@@ -1953,8 +1955,8 @@ export default function App() {
       confirmLabel: 'Delete Permanently',
       showRecycleCheckbox: true,
       action: (moveToRecycle) => {
-        if (moveToRecycle) executeMoveToRecycleBin(safeIds);
-        else executePermanentDelete(safeIds);
+        if (moveToRecycle) executeMoveToRecycleBin(safeIds, extraNodes);
+        else executePermanentDelete(safeIds, extraNodes);
       },
     });
   };
@@ -2001,13 +2003,19 @@ export default function App() {
   };
 
   // Permanent delete
-  const executePermanentDelete = async (ids: string[]) => {
+  const executePermanentDelete = async (ids: string[], extraNodes?: FileNode[]) => {
+    const extraMap = new Map<string, FileNode>();
+    if (extraNodes) {
+      for (const n of extraNodes) extraMap.set(n.id, n);
+    }
+    const getNode = (id: string) => nodesById[id] || extraMap.get(id);
+
     if (isNativeMode) {
       let deletedCount = 0;
       let binChanged = false;
       const parentsToRefresh = new Set<string>();
       for (const id of ids) {
-        const target = nodesById[id];
+        const target = getNode(id);
         if (!target) continue;
         if (target.recycleBinId) {
           const res = deleteNativeRecycleBinItem(target.recycleBinId);
@@ -2023,7 +2031,11 @@ export default function App() {
         const res = deleteNativeItem(target.nativePath);
         if (res.ok) {
           deletedCount++;
-          const parentPath = target.parentId ? nodesById[target.parentId]?.nativePath : null;
+          const parentPath = target.parentId
+            ? getNode(target.parentId)?.nativePath
+            : target.nativePath.includes('/')
+              ? target.nativePath.slice(0, target.nativePath.lastIndexOf('/'))
+              : undefined;
           if (parentPath) parentsToRefresh.add(parentPath);
         } else if (res.error) {
           showToast(res.error);
@@ -2035,6 +2047,7 @@ export default function App() {
       if (binChanged) loadNativeRecycleBinItems();
       setSelectedIds(new Set());
       if (deletedCount > 0) {
+        setAnalyzerRefreshTick((t) => t + 1);
         showToast(`Deleted ${deletedCount} ${deletedCount === 1 ? 'item' : 'items'} permanently`);
       }
       return;
@@ -2042,10 +2055,11 @@ export default function App() {
 
     const subtree = collectSubtreeIds(ids);
     for (const id of subtree) {
-      if (nodesById[id]?.hasBlob) await deleteBlob(id);
+      if (getNode(id)?.hasBlob) await deleteBlob(id);
     }
     setNodes((prev) => prev.filter((n) => !subtree.has(n.id)));
     setSelectedIds(new Set());
+    setAnalyzerRefreshTick((t) => t + 1);
     showToast('Deleted permanently');
   };
 
@@ -2300,20 +2314,54 @@ export default function App() {
 
       {/* Main Workspace */}
       <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
-        {/* Iconic EX File Manager Blue Top App Bar */}
-        <header className="bg-[#1D6FD8] dark:bg-[#132238] text-white shrink-0 shadow-xs pt-safe">
-          <div className="h-14 px-3 sm:px-5 flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5 min-w-0">
+        {/* Compact Single-Row Blue Top Bar with Icon-Only Tabs + Slide-Left Clipboard Gesture */}
+        <header
+          className="bg-[#1D6FD8] dark:bg-[#132238] text-white shrink-0 shadow-xs pt-safe select-none"
+          onTouchStart={(e) => {
+            if (e.touches.length === 1) {
+              topSwipeRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+            }
+          }}
+          onTouchEnd={(e) => {
+            if (!topSwipeRef.current || e.changedTouches.length === 0) return;
+            const dx = e.changedTouches[0].clientX - topSwipeRef.current.x;
+            const dy = e.changedTouches[0].clientY - topSwipeRef.current.y;
+            topSwipeRef.current = null;
+            if (dx < -45 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+              setClipboardOpen(true);
+            }
+          }}
+          onMouseDown={(e) => {
+            if (e.button === 0 && (e.target as HTMLElement).tagName !== 'INPUT') {
+              topSwipeRef.current = { x: e.clientX, y: e.clientY };
+            }
+          }}
+          onMouseUp={(e) => {
+            if (!topSwipeRef.current) return;
+            const dx = e.clientX - topSwipeRef.current.x;
+            const dy = e.clientY - topSwipeRef.current.y;
+            topSwipeRef.current = null;
+            if (dx < -55 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+              setClipboardOpen(true);
+            }
+          }}
+          onMouseLeave={() => {
+            topSwipeRef.current = null;
+          }}
+        >
+          <div className="h-14 px-2 sm:px-4 flex items-center justify-between gap-1.5">
+            {/* Left zone: Menu button + Compact Tabs (icon only when unselected, icon+name when selected) */}
+            <div className="flex items-center gap-1 min-w-0 flex-1 overflow-x-auto explorer-scroll">
               <button
                 onClick={() => setMobileMenuOpen(true)}
                 aria-label="Open navigation menu"
-                className="lg:hidden p-2 -ml-1 rounded-full text-white/90 hover:bg-white/15 shrink-0"
+                className="lg:hidden p-2 rounded-full text-white/90 hover:bg-white/15 shrink-0"
               >
                 <Menu className="w-5 h-5" />
               </button>
 
               {selectedIds.size > 0 ? (
-                <div className="flex items-center gap-2 min-w-0">
+                <div className="flex items-center gap-1.5 min-w-0">
                   <button
                     onClick={() => setSelectedIds(new Set())}
                     aria-label="Clear selection"
@@ -2321,29 +2369,91 @@ export default function App() {
                   >
                     <X className="w-4 h-4" />
                   </button>
-                  <span className="font-display text-[17px] font-semibold tracking-tight whitespace-nowrap tabular-nums">
+                  <span className="font-display text-[15.5px] font-semibold tracking-tight whitespace-nowrap tabular-nums">
                     {selectedIds.size} selected
                   </span>
                 </div>
               ) : (
-                <h1 className="font-display text-[17px] font-semibold tracking-tight whitespace-nowrap shrink-0 truncate">
-                  {activeSection === 'home'
-                    ? 'FS File Manager'
-                    : activeSection === 'analyzer'
-                      ? 'Storage Analyzer'
-                      : activeSection === 'apps'
-                        ? 'Apps'
-                        : activeSection === 'tools'
-                          ? 'Tools'
-                          : getSectionContext(activeSection, primaryFolderId, nodesById).title}
-                </h1>
+                <nav
+                  aria-label="Workspace tabs"
+                  className="flex items-center gap-1 min-w-0"
+                >
+                  {(
+                    [
+                      { id: 'home', label: 'Home', Icon: Home },
+                      { id: 'internal', label: 'Internal', Icon: HardDrive },
+                      { id: 'sdcard', label: 'SD Card', Icon: MemoryStick },
+                    ] as Array<{ id: NavSection; label: string; Icon: React.ComponentType<{ className?: string }> }>
+                  ).map((tab) => {
+                    const isActive = activeSection === tab.id;
+                    const Icon = tab.Icon;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => handleSelectSection(tab.id)}
+                        title={tab.label}
+                        aria-label={tab.label}
+                        className={`relative h-9 rounded-full flex items-center gap-1.5 shrink-0 transition-all whitespace-nowrap ${
+                          isActive
+                            ? 'px-3 bg-white/20 text-white font-semibold'
+                            : 'w-9 justify-center text-white/75 hover:text-white hover:bg-white/10'
+                        }`}
+                      >
+                        <Icon className="w-[18px] h-[18px] shrink-0" />
+                        {isActive && (
+                          <span className="text-[13px] leading-none">{tab.label}</span>
+                        )}
+                      </button>
+                    );
+                  })}
+
+                  {!['home', 'internal', 'sdcard'].includes(activeSection) && (() => {
+                    const extraMeta: Record<string, { label: string; Icon: React.ComponentType<{ className?: string }> }> = {
+                      apps: { label: 'Apps', Icon: AppWindow },
+                      tools: { label: 'Tools', Icon: Wrench },
+                      analyzer: { label: 'Analyse', Icon: PieChart },
+                      images: { label: 'Images', Icon: ImageIcon },
+                      audio: { label: 'Audio', Icon: Music },
+                      videos: { label: 'Video', Icon: Film },
+                      documents: { label: 'Docs', Icon: FileText },
+                      archives: { label: 'Archive', Icon: Archive },
+                      apks: { label: 'APKs', Icon: Package },
+                      downloads: { label: 'Downloads', Icon: FolderDown },
+                      recent: { label: 'Recent', Icon: Clock },
+                      favorites: { label: 'Starred', Icon: Star },
+                      trash: { label: 'Bin', Icon: Trash2 },
+                    };
+                    const meta = extraMeta[activeSection] || {
+                      label: getSectionContext(activeSection, primaryFolderId, nodesById).title,
+                      Icon: HardDrive,
+                    };
+                    const ExtraIcon = meta.Icon;
+                    return (
+                      <div className="h-9 pl-3 pr-1.5 rounded-full bg-white/20 text-white font-semibold flex items-center gap-1.5 shrink-0 whitespace-nowrap">
+                        <ExtraIcon className="w-[17px] h-[17px] shrink-0" />
+                        <span className="text-[13px] leading-none max-w-[100px] sm:max-w-[160px] truncate">
+                          {meta.label}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleSelectSection('home')}
+                          aria-label="Close tab"
+                          className="p-0.5 rounded-full hover:bg-white/20 text-white/85 hover:text-white"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    );
+                  })()}
+                </nav>
               )}
             </div>
 
-            <div className="flex items-center gap-1 min-w-0">
-              {/* Icon-only expandable Search bar */}
+            {/* Right zone: Search, New, View Options, Dual Pane (no Clipboard button — swipe left on header!) */}
+            <div className="flex items-center gap-0.5 shrink-0">
               {searchExpanded || searchQuery ? (
-                <div className="relative w-36 sm:w-56 md:w-64 min-w-0">
+                <div className="relative w-32 sm:w-52 md:w-60 min-w-0">
                   <Search className="w-4 h-4 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
                     type="text"
@@ -2364,7 +2474,7 @@ export default function App() {
                         setSearchExpanded(false);
                       }
                     }}
-                    placeholder="Search files…"
+                    placeholder="Search…"
                     className="w-full h-8.5 pl-8 pr-7 rounded-lg bg-white text-[13px] text-slate-900 placeholder:text-slate-400 focus:outline-none shadow-xs"
                   />
                   <button
@@ -2399,25 +2509,10 @@ export default function App() {
                     }
                     title="New Folder"
                     aria-label="New Folder"
-                    className="inline-flex items-center gap-1 px-2 py-1.5 rounded-full text-white/95 hover:bg-white/15 shrink-0"
+                    className="inline-flex items-center gap-1 p-2 sm:px-2.5 sm:py-1.5 rounded-full text-white/95 hover:bg-white/15 shrink-0"
                   >
                     <FolderPlus className="w-[18px] h-[18px]" />
                     <span className="hidden sm:inline text-[12.5px] font-medium">New</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setClipboardOpen(true)}
-                    title="Clipboard"
-                    aria-label="Open clipboard"
-                    className="relative p-2 rounded-full text-white/90 hover:bg-white/15 shrink-0"
-                  >
-                    <ClipboardList className="w-[18px] h-[18px]" />
-                    {clipboardHistory.length > 0 && (
-                      <span className="absolute top-1 right-1 min-w-[14px] h-[14px] px-0.5 rounded-full bg-amber-400 text-slate-900 text-[9.5px] font-bold flex items-center justify-center leading-none">
-                        {clipboardHistory.length}
-                      </span>
-                    )}
                   </button>
 
                   <button
@@ -2446,55 +2541,6 @@ export default function App() {
               )}
             </div>
           </div>
-
-          {/* Iconic EX File Manager Tab Strip */}
-          <div className="px-2 sm:px-4 flex items-center gap-1 overflow-x-auto explorer-scroll border-t border-white/10">
-            {(
-              [
-                { id: 'home', label: 'Home' },
-                { id: 'internal', label: 'Internal Storage' },
-                { id: 'sdcard', label: 'SD Card' },
-              ] as Array<{ id: NavSection; label: string }>
-            ).map((tab) => {
-              const isActive = activeSection === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  onClick={() => handleSelectSection(tab.id)}
-                  className={`relative px-3.5 py-2.5 text-[13px] font-medium whitespace-nowrap shrink-0 transition-colors ${
-                    isActive ? 'text-white' : 'text-white/70 hover:text-white'
-                  }`}
-                >
-                  <span>{tab.label}</span>
-                  {isActive && (
-                    <span className="absolute left-2 right-2 bottom-0 h-[3px] rounded-t-full bg-white" />
-                  )}
-                </button>
-              );
-            })}
-
-            {!['home', 'internal', 'sdcard'].includes(activeSection) && (
-              <div className="relative px-3.5 py-2.5 text-[13px] font-medium text-white whitespace-nowrap shrink-0 flex items-center gap-2">
-                <span>
-                  {activeSection === 'analyzer'
-                    ? 'Storage Analyzer'
-                    : activeSection === 'apps'
-                      ? 'Apps'
-                      : activeSection === 'tools'
-                        ? 'Tools'
-                        : getSectionContext(activeSection, primaryFolderId, nodesById).title}
-                </span>
-                <button
-                  onClick={() => handleSelectSection('home')}
-                  aria-label="Close tab"
-                  className="p-0.5 rounded-full hover:bg-white/20 text-white/80 hover:text-white"
-                >
-                  <X className="w-3 h-3" />
-                </button>
-                <span className="absolute left-2 right-2 bottom-0 h-[3px] rounded-t-full bg-white" />
-              </div>
-            )}
-          </div>
         </header>
 
         {/* Main Viewport */}
@@ -2520,24 +2566,18 @@ export default function App() {
           {activeSection === 'home' ? (
             <div className="flex-1 overflow-y-auto explorer-scroll">
               <HomeDashboard
-                nodes={nodes}
-                nodesById={nodesById}
                 volumes={activeVolumes}
                 volumeStats={volumeStats}
                 categoryStats={categoryStats}
-                recentFiles={recentFiles}
+                recentCount={recentFiles.length}
                 onNavigateSection={handleSelectSection}
-                onOpenFolder={(fid) => navigateToFolder(fid, 'primary')}
-                onPreviewFile={(file) =>
-                  setPreviewState({
-                    nodeId: file.id,
-                    galleryIds: recentFiles.map((r) => r.id),
-                  })
-                }
-                onToggleStar={handleToggleStar}
                 onOpenTool={(tool) => {
                   setActiveToolId(tool);
                   setActiveSection('tools');
+                }}
+                onOpenAnalyzer={(initialTab = 'all') => {
+                  setAnalyzerInitialTab(initialTab);
+                  setFolderAnalyzerOpen(true);
                 }}
               />
             </div>
@@ -2625,7 +2665,6 @@ export default function App() {
                 onRename={(node) => setRenameNode(node)}
                 onCompress={handleCompress}
                 onExtract={handleExtractZip}
-                onDownload={handleDownload}
                 onProperties={(node) => setPropertiesNodeId(node.id)}
                 onTrash={handleTrashNodes}
                 onRestore={handleRestoreNodes}
@@ -2639,6 +2678,7 @@ export default function App() {
                 onSortChange={(k) => handleSortChange(k, primaryScopeKey)}
                 onAnalyzeFolder={() => {
                   setActivePane('primary');
+                  setAnalyzerInitialTab('all');
                   setFolderAnalyzerOpen(true);
                 }}
                 onOpenAsZip={(n) => setZipBrowserNode(n)}
@@ -2698,7 +2738,6 @@ export default function App() {
                   onRename={(node) => setRenameNode(node)}
                   onCompress={handleCompress}
                   onExtract={handleExtractZip}
-                  onDownload={handleDownload}
                   onProperties={(node) => setPropertiesNodeId(node.id)}
                   onTrash={handleTrashNodes}
                   onRestore={handleRestoreNodes}
@@ -2712,6 +2751,7 @@ export default function App() {
                   onSortChange={(k) => handleSortChange(k, secondaryScopeKey)}
                   onAnalyzeFolder={() => {
                     setActivePane('secondary');
+                    setAnalyzerInitialTab('all');
                     setFolderAnalyzerOpen(true);
                   }}
                   onOpenAsZip={(n) => setZipBrowserNode(n)}
@@ -2893,7 +2933,7 @@ export default function App() {
                 clipboard || selectedIds.size > 0
                   ? 'bottom-[calc(72px+var(--safe-bottom))]'
                   : 'bottom-[calc(18px+var(--safe-bottom))]'
-              } left-1/2 -translate-x-1/2 z-40 px-4 py-2 rounded-full bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-[13px] font-medium shadow-lg whitespace-nowrap`}
+              } left-1/2 -translate-x-1/2 z-[80] px-4 py-2 rounded-full bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-[13px] font-medium shadow-lg whitespace-nowrap`}
             >
               {toast.text}
             </div>
@@ -2910,7 +2950,6 @@ export default function App() {
           setPreviewState((prev) => (prev ? { ...prev, nodeId: n.id } : null))
         }
         onSaveText={handleSaveText}
-        onDownload={handleDownload}
         onExtractZip={handleExtractZip}
         onOpenProperties={(n) => setPropertiesNodeId(n.id)}
         onNotify={showToast}
@@ -2957,15 +2996,37 @@ export default function App() {
         }}
       />
 
-      {/* Current Folder Storage Analyzer Modal */}
+      {/* Current Folder Storage Analyzer (Full Screen) */}
       <FolderAnalyzerModal
         open={folderAnalyzerOpen}
         folderNode={nodesById[activeTargetFolderId] || null}
         allNodes={nodes}
         nodesById={nodesById}
+        refreshToken={analyzerRefreshTick}
+        initialTab={analyzerInitialTab}
         onClose={() => setFolderAnalyzerOpen(false)}
         onOpenFolder={(fid) => navigateToFolder(fid, activePane)}
-        onPreviewFile={(file) => setPreviewState({ nodeId: file.id, galleryIds: [file.id] })}
+        onPreviewFile={(file) => {
+          setNodes((prev) => (prev.some((n) => n.id === file.id) ? prev : [...prev, file]));
+          handleOpenNode(file, [file], activePane);
+        }}
+        onMoveNodes={(items) => {
+          pickerExtraNodesRef.current = items;
+          setNodes((prev) => {
+            const existing = new Set(prev.map((n) => n.id));
+            const additions = items.filter((it) => !existing.has(it.id));
+            return additions.length > 0 ? [...prev, ...additions] : prev;
+          });
+          setPickerModal({ open: true, mode: 'move', ids: items.map((it) => it.id) });
+        }}
+        onDeleteNodes={(items) => {
+          setNodes((prev) => {
+            const existing = new Set(prev.map((n) => n.id));
+            const additions = items.filter((it) => !existing.has(it.id));
+            return additions.length > 0 ? [...prev, ...additions] : prev;
+          });
+          handleTrashNodes(items.map((it) => it.id), items);
+        }}
       />
 
       {/* Create Folder / File Modal */}
@@ -2996,6 +3057,7 @@ export default function App() {
             : new Set()
         }
         onClose={() => {
+          pickerExtraNodesRef.current = [];
           setPickerModal((prev) => ({ ...prev, open: false }));
           setPendingZipExtract(null);
         }}
@@ -3010,7 +3072,9 @@ export default function App() {
             setPendingZipExtract(null);
             return;
           }
-          if (pickerModal.mode === 'move') moveNodesToFolder(pickerModal.ids, targetId);
+          const extras = pickerExtraNodesRef.current;
+          pickerExtraNodesRef.current = [];
+          if (pickerModal.mode === 'move') moveNodesToFolder(pickerModal.ids, targetId, extras);
           else copyNodesToFolder(pickerModal.ids, targetId);
         }}
       />

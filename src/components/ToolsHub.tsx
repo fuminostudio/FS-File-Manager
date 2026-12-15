@@ -5,7 +5,6 @@ import {
   Check,
   Code2,
   Copy,
-  Download,
   FileCode2,
   Files,
   FolderOpen,
@@ -81,17 +80,6 @@ const TOOL_TABS: Array<{
     colorCls: 'text-emerald-600 dark:text-emerald-400',
   },
 ];
-
-function triggerBlobDownload(blob: Blob, filename: string) {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 4000);
-}
 
 /** Encode AudioBuffer to uncompressed 16-bit PCM WAV Blob */
 function encodeWav(buffer: AudioBuffer, targetRate: number, mono: boolean): Blob {
@@ -438,14 +426,6 @@ const ImageConverterTool: React.FC<{
                     <Save className="w-3.5 h-3.5" />
                     <span>Save to Storage</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => triggerBlobDownload(outBlob, outName)}
-                    className="min-h-[38px] px-3 inline-flex items-center justify-center gap-1.5 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[12.5px] font-medium text-slate-800 dark:text-slate-200"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>Download</span>
-                  </button>
                 </div>
               </div>
             )}
@@ -659,14 +639,6 @@ const AudioConverterTool: React.FC<{
                 >
                   <Save className="w-3.5 h-3.5" />
                   <span>Save to Storage</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => triggerBlobDownload(outBlob, outName)}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[12.5px] font-medium text-slate-800 dark:text-slate-200"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>Download</span>
                 </button>
               </div>
             </div>
@@ -1546,14 +1518,6 @@ Because the workflow caches \`~/.android/debug.keystore\`, future pushes update 
             >
               <Save className="w-3.5 h-3.5" />
               <span>Save to Storage</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => triggerBlobDownload(outBlob, outName)}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[12.5px] font-medium text-slate-800 dark:text-slate-200"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>Download</span>
             </button>
           </div>
         </div>

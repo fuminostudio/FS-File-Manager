@@ -1797,6 +1797,46 @@ public class MainActivity extends BridgeActivity {
             });
         }
 
+        private void collectDeepFiles(File dir, int depth, List<File> out, int limit) {
+            if (dir == null || depth > 7 || out.size() >= limit) return;
+            File[] children = dir.listFiles();
+            if (children == null) return;
+            for (File f : children) {
+                if (out.size() >= limit) break;
+                if (f.isDirectory()) {
+                    String n = f.getName();
+                    if (".".equals(n) || "..".equals(n)) continue;
+                    collectDeepFiles(f, depth + 1, out, limit);
+                } else if (f.isFile()) {
+                    out.add(f);
+                }
+            }
+        }
+
+        private String computeQuickFingerprint(File f) {
+            try {
+                long len = f.length();
+                java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+                md.update(Long.toString(len).getBytes(StandardCharsets.UTF_8));
+                byte[] buf = new byte[64 * 1024];
+                try (RandomAccessFile raf = new RandomAccessFile(f, "r")) {
+                    int n = raf.read(buf);
+                    if (n > 0) md.update(buf, 0, n);
+                    if (len > buf.length) {
+                        raf.seek(Math.max(0L, len - buf.length));
+                        int n2 = raf.read(buf);
+                        if (n2 > 0) md.update(buf, 0, n2);
+                    }
+                }
+                byte[] digest = md.digest();
+                StringBuilder hex = new StringBuilder(digest.length * 2);
+                for (byte b : digest) hex.append(String.format("%02x", b));
+                return hex.toString();
+            } catch (Exception ignored) {
+                return "";
+            }
+        }
+
         @JavascriptInterface
         public String analyzeFolder(String dirPath) {
             try {
@@ -1830,11 +1870,44 @@ public class MainActivity extends BridgeActivity {
                     obj.put("modifiedAt", f.lastModified());
                     items.put(obj);
                 }
+
+                List<File> deepFiles = new ArrayList<>();
+                collectDeepFiles(dir, 0, deepFiles, 4000);
+                Map<Long, Integer> sizeCounts = new HashMap<>();
+                for (File df : deepFiles) {
+                    long sz = df.length();
+                    if (sz > 0) {
+                        Integer prev = sizeCounts.get(sz);
+                        sizeCounts.put(sz, prev == null ? 1 : prev + 1);
+                    }
+                }
+                int hashedCount = 0;
+                JSONArray allFiles = new JSONArray();
+                for (File df : deepFiles) {
+                    long sz = df.length();
+                    JSONObject obj = new JSONObject();
+                    obj.put("name", df.getName());
+                    obj.put("path", df.getAbsolutePath());
+                    obj.put("isDirectory", false);
+                    obj.put("size", sz);
+                    obj.put("modifiedAt", df.lastModified());
+                    Integer cnt = sizeCounts.get(sz);
+                    if (cnt != null && cnt >= 2 && hashedCount < 250) {
+                        String fp = computeQuickFingerprint(df);
+                        if (!fp.isEmpty()) {
+                            obj.put("dupHash", fp);
+                            hashedCount++;
+                        }
+                    }
+                    allFiles.put(obj);
+                }
+
                 JSONObject res = new JSONObject();
                 res.put("totalBytes", totalBytes);
                 res.put("fileCount", fileCount);
                 res.put("folderCount", folderCount);
                 res.put("items", items);
+                res.put("allFiles", allFiles);
                 return jsonOk(res);
             } catch (Exception e) {
                 return jsonErr(e.getMessage());

@@ -5,7 +5,6 @@ import {
   ChevronLeft,
   ChevronRight,
   Code2,
-  Download,
   ExternalLink,
   Eye,
   FileArchive,
@@ -55,6 +54,8 @@ import { PdfReader } from './readers/PdfReader';
 import { SpreadsheetReader } from './readers/SpreadsheetReader';
 import { DocxReader } from './readers/DocxReader';
 import { HexViewer } from './readers/HexViewer';
+import { VideoPlayer } from './VideoPlayer';
+import { MusicPlayer } from './MusicPlayer';
 
 interface PreviewModalProps {
   node: FileNode | null;
@@ -62,7 +63,6 @@ interface PreviewModalProps {
   onClose: () => void;
   onSelectNode: (node: FileNode) => void;
   onSaveText: (nodeId: string, content: string) => void;
-  onDownload: (node: FileNode) => void;
   onExtractZip: (node: FileNode) => void;
   onOpenProperties: (node: FileNode) => void;
   onNotify?: (msg: string) => void;
@@ -77,7 +77,6 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
   onClose,
   onSelectNode,
   onSaveText,
-  onDownload,
   onExtractZip,
   onOpenProperties,
   onNotify,
@@ -86,6 +85,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState(false);
+  const [swipeOffsetX, setSwipeOffsetX] = useState(0);
   const [rotation, setRotation] = useState(0);
   const [htmlReloadKey, setHtmlReloadKey] = useState(0);
   const [htmlFullscreen, setHtmlFullscreen] = useState(false);
@@ -101,6 +101,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
 
   const pinchRef = useRef<{ dist: number; startZoom: number } | null>(null);
   const dragRef = useRef<{ x: number; y: number; startPanX: number; startPanY: number } | null>(null);
+  const swipeRef = useRef<{ x: number; y: number; locked: 'x' | 'y' | null } | null>(null);
   const lastTapRef = useRef<number>(0);
 
   const previewUrl = useNodePreviewUrl(node, 18 * 1024 * 1024);
@@ -120,14 +121,25 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
   const editable = node ? isTextEditable(node) && !isPdf && !isDocx : false;
   const isRasterImage = category === 'images' && !isSvg;
 
-  const currentIdx = node ? galleryNodes.findIndex((g) => g.id === node.id) : -1;
-  const hasPrev = currentIdx > 0;
-  const hasNext = currentIdx >= 0 && currentIdx < galleryNodes.length - 1;
+  const imageGallery = galleryNodes.filter(
+    (g) => g.kind === 'file' && (g.category || detectCategory(g.name, g.mimeType)) === 'images'
+  );
+  const videoPlaylist = galleryNodes.filter(
+    (g) => g.kind === 'file' && (g.category || detectCategory(g.name, g.mimeType)) === 'videos'
+  );
+  const audioPlaylist = galleryNodes.filter(
+    (g) => g.kind === 'file' && (g.category || detectCategory(g.name, g.mimeType)) === 'audio'
+  );
+
+  const currentImgIdx = node ? imageGallery.findIndex((g) => g.id === node.id) : -1;
+  const hasPrevImg = currentImgIdx > 0;
+  const hasNextImg = currentImgIdx >= 0 && currentImgIdx < imageGallery.length - 1;
 
   // Initialize reader state when switching files
   useEffect(() => {
     setZoom(1);
     setPan({ x: 0, y: 0 });
+    setSwipeOffsetX(0);
     setIsDragging(false);
     setRotation(0);
     setHtmlReloadKey(0);
@@ -293,7 +305,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
     };
   }, [backRef, node, htmlFullscreen, onClose]);
 
-  // Keyboard shortcuts
+  // Keyboard shortcuts (images only for ArrowLeft / ArrowRight when viewing images)
   useEffect(() => {
     if (!node) return;
     const onKey = (e: KeyboardEvent) => {
@@ -301,18 +313,62 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
         if (htmlFullscreen) exitHtmlFullscreen();
         else onClose();
       }
-      if (e.key === 'ArrowLeft' && hasPrev && !editable) {
-        onSelectNode(galleryNodes[currentIdx - 1]);
-      }
-      if (e.key === 'ArrowRight' && hasNext && !editable) {
-        onSelectNode(galleryNodes[currentIdx + 1]);
+      if (isRasterImage || isSvg) {
+        if (e.key === 'ArrowLeft' && hasPrevImg) {
+          onSelectNode(imageGallery[currentImgIdx - 1]);
+        }
+        if (e.key === 'ArrowRight' && hasNextImg) {
+          onSelectNode(imageGallery[currentImgIdx + 1]);
+        }
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [node, hasPrev, hasNext, currentIdx, galleryNodes, onClose, onSelectNode, editable, htmlFullscreen]);
+  }, [
+    node,
+    isRasterImage,
+    isSvg,
+    hasPrevImg,
+    hasNextImg,
+    currentImgIdx,
+    imageGallery,
+    onClose,
+    onSelectNode,
+    htmlFullscreen,
+  ]);
 
   if (!node) return null;
+
+  // Dedicated full-screen Video Player
+  if (category === 'videos' && !editable) {
+    return (
+      <VideoPlayer
+        node={node}
+        previewUrl={previewUrl}
+        playlist={videoPlaylist.length > 0 ? videoPlaylist : [node]}
+        onSelectNode={onSelectNode}
+        onClose={() => {
+          setNativeImmersiveFullscreen(false);
+          onClose();
+        }}
+        onOpenProperties={onOpenProperties}
+      />
+    );
+  }
+
+  // Dedicated full-screen Music Player
+  if (category === 'audio' && !editable) {
+    return (
+      <MusicPlayer
+        node={node}
+        previewUrl={previewUrl}
+        playlist={audioPlaylist.length > 0 ? audioPlaylist : [node]}
+        onSelectNode={onSelectNode}
+        onClose={onClose}
+        onOpenProperties={onOpenProperties}
+      />
+    );
+  }
 
   const apkIconUrl = isApk && node.nativePath ? getNativeApkIconUrl(node.nativePath) : null;
 
@@ -342,6 +398,9 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
             </h2>
             <p className="text-[12px] font-mono tabular-nums text-slate-500 dark:text-slate-400 truncate">
               {formatBytes(node.size)}
+              {isRasterImage && imageGallery.length > 1 && currentImgIdx >= 0
+                ? ` · ${currentImgIdx + 1} / ${imageGallery.length}`
+                : ''}
               {node.dimensions ? ` · ${node.dimensions}` : ''}
               {node.durationLabel ? ` · ${node.durationLabel}` : ''}
               {` · ${formatDateExact(node.modifiedAt)}`}
@@ -514,13 +573,6 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
               </button>
             )}
             <button
-              onClick={() => onDownload(node)}
-              title="Download file"
-              className="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
-            >
-              <Download className="w-4 h-4" />
-            </button>
-            <button
               onClick={() => onOpenProperties(node)}
               title="File properties"
               className="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
@@ -615,11 +667,15 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
                   const dy = e.touches[0].clientY - e.touches[1].clientY;
                   pinchRef.current = { dist: Math.hypot(dx, dy) || 1, startZoom: zoom };
                   dragRef.current = null;
+                  swipeRef.current = null;
+                  setSwipeOffsetX(0);
                   setIsDragging(false);
                 } else if (e.touches.length === 1) {
                   const now = Date.now();
                   if (now - lastTapRef.current < 280) {
                     lastTapRef.current = 0;
+                    swipeRef.current = null;
+                    setSwipeOffsetX(0);
                     if (zoom > 1.05) {
                       setZoom(1);
                       setPan({ x: 0, y: 0 });
@@ -629,7 +685,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
                     return;
                   }
                   lastTapRef.current = now;
-                  if (zoom > 1) {
+                  if (zoom > 1.05) {
                     dragRef.current = {
                       x: e.touches[0].clientX,
                       y: e.touches[0].clientY,
@@ -637,6 +693,12 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
                       startPanY: pan.y,
                     };
                     setIsDragging(true);
+                  } else {
+                    swipeRef.current = {
+                      x: e.touches[0].clientX,
+                      y: e.touches[0].clientY,
+                      locked: null,
+                    };
                   }
                 }
               }}
@@ -651,16 +713,38 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
                   );
                   setZoom(next);
                   if (next <= 1.02) setPan({ x: 0, y: 0 });
-                } else if (e.touches.length === 1 && dragRef.current && zoom > 1) {
+                } else if (e.touches.length === 1 && dragRef.current && zoom > 1.05) {
                   setPan({
                     x: dragRef.current.startPanX + (e.touches[0].clientX - dragRef.current.x),
                     y: dragRef.current.startPanY + (e.touches[0].clientY - dragRef.current.y),
                   });
+                } else if (e.touches.length === 1 && swipeRef.current && zoom <= 1.05) {
+                  const dx = e.touches[0].clientX - swipeRef.current.x;
+                  const dy = e.touches[0].clientY - swipeRef.current.y;
+                  if (!swipeRef.current.locked && (Math.abs(dx) > 10 || Math.abs(dy) > 10)) {
+                    swipeRef.current.locked = Math.abs(dx) > Math.abs(dy) ? 'x' : 'y';
+                  }
+                  if (swipeRef.current.locked === 'x') {
+                    // Add light edge resistance when no neighbor image exists
+                    const resist =
+                      (dx > 0 && !hasPrevImg) || (dx < 0 && !hasNextImg) ? 0.25 : 0.85;
+                    setSwipeOffsetX(dx * resist);
+                  }
                 }
               }}
               onTouchEnd={(e) => {
                 if (e.touches.length < 2) pinchRef.current = null;
                 if (e.touches.length === 0) {
+                  if (swipeRef.current && swipeRef.current.locked === 'x' && zoom <= 1.05) {
+                    const finalDx = swipeOffsetX;
+                    if (finalDx < -60 && hasNextImg) {
+                      onSelectNode(imageGallery[currentImgIdx + 1]);
+                    } else if (finalDx > 60 && hasPrevImg) {
+                      onSelectNode(imageGallery[currentImgIdx - 1]);
+                    }
+                  }
+                  swipeRef.current = null;
+                  setSwipeOffsetX(0);
                   dragRef.current = null;
                   setIsDragging(false);
                 }
@@ -698,11 +782,11 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
                   draggable={false}
                   referrerPolicy="no-referrer"
                   style={{
-                    transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom}) rotate(${rotation}deg)`,
+                    transform: `translate(${pan.x + swipeOffsetX}px, ${pan.y}px) scale(${zoom}) rotate(${rotation}deg)`,
                     transition:
-                      isDragging || pinchRef.current
+                      isDragging || pinchRef.current || swipeRef.current?.locked === 'x'
                         ? 'none'
-                        : 'transform 160ms cubic-bezier(0.16, 1, 0.3, 1)',
+                        : 'transform 180ms cubic-bezier(0.16, 1, 0.3, 1)',
                   }}
                   className="max-w-full max-h-[78vh] object-contain rounded-lg shadow-sm pointer-events-none select-none"
                 />
@@ -712,20 +796,20 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
                 </div>
               )}
 
-              {zoom <= 1 && hasPrev && (
+              {zoom <= 1.05 && hasPrevImg && (
                 <button
-                  onClick={() => onSelectNode(galleryNodes[currentIdx - 1])}
-                  aria-label="Previous file"
-                  className="absolute left-4 top-1/2 -translate-y-1/2 p-2.5 rounded-full bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 shadow-md hover:bg-white dark:hover:bg-slate-800"
+                  onClick={() => onSelectNode(imageGallery[currentImgIdx - 1])}
+                  aria-label="Previous image"
+                  className="absolute left-3 sm:left-4 top-1/2 -translate-y-1/2 p-2.5 rounded-full bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 shadow-md hover:bg-white dark:hover:bg-slate-800"
                 >
                   <ChevronLeft className="w-5 h-5" />
                 </button>
               )}
-              {zoom <= 1 && hasNext && (
+              {zoom <= 1.05 && hasNextImg && (
                 <button
-                  onClick={() => onSelectNode(galleryNodes[currentIdx + 1])}
-                  aria-label="Next file"
-                  className="absolute right-4 top-1/2 -translate-y-1/2 p-2.5 rounded-full bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 shadow-md hover:bg-white dark:hover:bg-slate-800"
+                  onClick={() => onSelectNode(imageGallery[currentImgIdx + 1])}
+                  aria-label="Next image"
+                  className="absolute right-3 sm:right-4 top-1/2 -translate-y-1/2 p-2.5 rounded-full bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 shadow-md hover:bg-white dark:hover:bg-slate-800"
                 >
                   <ChevronRight className="w-5 h-5" />
                 </button>
@@ -815,72 +899,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
               )
             )}
 
-          {/* 9. Audio Player */}
-          {category === 'audio' && !editable && (
-            <div className="min-h-[380px] flex flex-col items-center justify-center p-8 text-center">
-              <div className="w-16 h-16 rounded-2xl bg-violet-100 dark:bg-violet-500/15 text-violet-600 dark:text-violet-400 flex items-center justify-center mb-4">
-                <span className="font-mono text-sm font-semibold uppercase">{rawExt || 'AUDIO'}</span>
-              </div>
-              <h3 className="font-display text-lg font-semibold text-slate-900 dark:text-white">
-                {node.name}
-              </h3>
-              <p className="mt-1 text-sm text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-                {formatBytes(node.size)}
-                {node.durationLabel ? ` · ${node.durationLabel}` : ''}
-              </p>
-              {previewUrl ? (
-                <audio controls src={previewUrl} className="mt-6 w-full max-w-md" />
-              ) : (
-                <p className="mt-6 text-xs text-slate-500 dark:text-slate-400 max-w-sm">
-                  Sample audio entry. Upload any MP3, WAV, FLAC, M4A, or OGG file to play it here.
-                </p>
-              )}
-            </div>
-          )}
 
-          {/* 10. Video Player */}
-          {category === 'videos' && !editable && (
-            <div className="w-full h-full min-h-[420px] flex flex-col items-center justify-center bg-black p-2 sm:p-6">
-              {previewUrl ? (
-                <video
-                  key={previewUrl}
-                  controls
-                  autoPlay
-                  playsInline
-                  preload="metadata"
-                  src={previewUrl}
-                  className="max-w-full max-h-full rounded-lg bg-black"
-                />
-              ) : (
-                <div className="text-center p-8 text-white">
-                  <div className="w-16 h-16 rounded-2xl bg-rose-500/20 text-rose-400 flex items-center justify-center mx-auto mb-4">
-                    <span className="font-mono text-sm font-semibold uppercase">{rawExt || 'VIDEO'}</span>
-                  </div>
-                  <h3 className="font-display text-lg font-semibold">
-                    {node.name}
-                  </h3>
-                  <p className="mt-1 text-sm text-slate-400 font-mono tabular-nums">
-                    {formatBytes(node.size)}
-                    {node.dimensions ? ` · ${node.dimensions}` : ''}
-                    {node.durationLabel ? ` · ${node.durationLabel}` : ''}
-                  </p>
-                  {node.nativePath ? (
-                    <button
-                      onClick={() => openNativeFileExternally(node.nativePath!, node.mimeType)}
-                      className="mt-5 inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium bg-[#1D6FD8] text-white hover:bg-blue-700"
-                    >
-                      <ExternalLink className="w-4 h-4" />
-                      <span>Play in Android Video Player</span>
-                    </button>
-                  ) : (
-                    <p className="mt-4 text-xs text-slate-400 max-w-sm mx-auto">
-                      Sample video entry. Upload any MP4, WebM, or MOV video to stream it directly.
-                    </p>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
 
           {/* 11. ZIP Archive Inspector */}
           {isZip && (
@@ -1106,13 +1125,15 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
                 <p className="mt-1 text-sm text-slate-500 dark:text-slate-400 font-mono tabular-nums">
                   {formatBytes(node.size)} · {node.mimeType}
                 </p>
-                <button
-                  onClick={() => onDownload(node)}
-                  className="mt-5 inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium bg-[#1D6FD8] text-white hover:bg-blue-700"
-                >
-                  <Download className="w-4 h-4" />
-                  <span>Download File</span>
-                </button>
+                {node.nativePath && (
+                  <button
+                    onClick={() => openNativeFileExternally(node.nativePath!, node.mimeType)}
+                    className="mt-5 inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium bg-[#1D6FD8] text-white hover:bg-blue-700"
+                  >
+                    <ExternalLink className="w-4 h-4" />
+                    <span>Open With App</span>
+                  </button>
+                )}
               </div>
             )
           )}

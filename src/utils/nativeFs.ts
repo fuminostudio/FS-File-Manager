@@ -72,6 +72,7 @@ export interface FolderAnalyzeEntry {
   size: number;
   category: FileCategory;
   modifiedAt: number;
+  dupHash?: string;
 }
 
 export interface FolderAnalyzeResult {
@@ -80,6 +81,7 @@ export interface FolderAnalyzeResult {
   fileCount: number;
   folderCount: number;
   items: FolderAnalyzeEntry[];
+  allFiles?: FolderAnalyzeEntry[];
   error?: string;
 }
 
@@ -454,6 +456,15 @@ export function analyzeNativeFolder(dirPath: string): FolderAnalyzeResult {
         isDirectory: boolean;
         size: number;
         modifiedAt: number;
+        dupHash?: string;
+      }>;
+      allFiles?: Array<{
+        name: string;
+        path: string;
+        isDirectory: boolean;
+        size: number;
+        modifiedAt: number;
+        dupHash?: string;
       }>;
       error?: string;
     };
@@ -467,20 +478,33 @@ export function analyzeNativeFolder(dirPath: string): FolderAnalyzeResult {
         error: parsed.error || 'Scan failed',
       };
     }
-    const items: FolderAnalyzeEntry[] = (Array.isArray(parsed.items) ? parsed.items : []).map((it) => ({
+    const mapEntry = (it: {
+      name: string;
+      path: string;
+      isDirectory: boolean;
+      size: number;
+      modifiedAt: number;
+      dupHash?: string;
+    }): FolderAnalyzeEntry => ({
       name: it.name,
       path: it.path,
       isDirectory: Boolean(it.isDirectory),
       size: Number(it.size) || 0,
       modifiedAt: Number(it.modifiedAt) || 0,
       category: it.isDirectory ? 'other' : detectCategory(it.name, inferMimeType(it.name)),
-    }));
+      dupHash: it.dupHash || undefined,
+    });
+    const items: FolderAnalyzeEntry[] = (Array.isArray(parsed.items) ? parsed.items : []).map(mapEntry);
+    const allFiles: FolderAnalyzeEntry[] = Array.isArray(parsed.allFiles)
+      ? parsed.allFiles.map(mapEntry)
+      : items.filter((i) => !i.isDirectory);
     return {
       ok: true,
       totalBytes: Number(parsed.totalBytes) || 0,
       fileCount: Number(parsed.fileCount) || 0,
       folderCount: Number(parsed.folderCount) || 0,
       items,
+      allFiles,
     };
   } catch {
     return { ok: false, totalBytes: 0, fileCount: 0, folderCount: 0, items: [], error: 'Parse error' };

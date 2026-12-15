@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ChevronDown, ChevronUp, Download, Package, Shield, X } from 'lucide-react';
+import { ChevronDown, ChevronUp, Package, Shield, X } from 'lucide-react';
 import { FileNode } from '../types/fs';
 import { formatBytes, formatDateExact } from '../utils/format';
 import {
@@ -285,7 +285,7 @@ export const ApkInstallModal: React.FC<ApkInstallModalProps> = ({
             onClick={handleInstall}
             className="min-h-[42px] px-4 rounded-xl text-[13.5px] font-semibold bg-emerald-600 text-white hover:bg-emerald-700 transition-colors inline-flex items-center justify-center gap-1.5"
           >
-            <Download className="w-4 h-4" />
+            <Package className="w-4 h-4" />
             <span>Install</span>
           </button>
         </div>

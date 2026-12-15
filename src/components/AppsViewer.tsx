@@ -1,12 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  Download,
   ExternalLink,
   Info,
   LayoutGrid,
   List,
   Package,
   RefreshCw,
+  Save,
   Search,
   Smartphone,
   Trash2,
@@ -25,6 +25,7 @@ import {
   openNativeAppInfo,
   uninstallNativeApp,
 } from '../utils/nativeFs';
+import { FileIcon } from './FileIcon';
 
 interface AppsViewerProps {
   apkNodes: FileNode[];
@@ -32,7 +33,7 @@ interface AppsViewerProps {
   onNotify: (msg: string) => void;
 }
 
-type AppTab = 'user' | 'system' | 'all';
+type AppTab = 'user' | 'system' | 'apks' | 'all';
 type AppSort = 'name' | 'size' | 'updated';
 
 const AppIconImg: React.FC<{
@@ -84,7 +85,7 @@ export const AppsViewer: React.FC<AppsViewerProps> = ({
   onNotify,
 }) => {
   const isNative = isNativeAndroidEnv() && typeof window.FSNativeBridge?.listInstalledApps === 'function';
-  const [tab, setTab] = useState<AppTab>('user');
+  const [tab, setTab] = useState<AppTab>(isNative ? 'user' : 'apks');
   const [sortBy, setSortBy] = useState<AppSort>('name');
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
   const [query, setQuery] = useState('');
@@ -119,8 +120,8 @@ export const AppsViewer: React.FC<AppsViewerProps> = ({
       if (a.isSystem) system++;
       else user++;
     }
-    return { user, system, all: apps.length };
-  }, [apps]);
+    return { user, system, apks: apkNodes.length, all: apps.length };
+  }, [apps, apkNodes.length]);
 
   const filteredApps = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -138,92 +139,41 @@ export const AppsViewer: React.FC<AppsViewerProps> = ({
       });
   }, [apps, tab, query, sortBy]);
 
-  const totalSize = useMemo(
-    () => filteredApps.reduce((acc, a) => acc + (a.size || 0), 0),
-    [filteredApps]
-  );
-
   const filteredApks = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return apkNodes;
-    return apkNodes.filter((n) => n.name.toLowerCase().includes(q));
-  }, [apkNodes, query]);
+    return apkNodes
+      .filter((n) => !q || n.name.toLowerCase().includes(q))
+      .sort((a, b) => {
+        if (sortBy === 'size') return b.size - a.size;
+        if (sortBy === 'updated') return b.modifiedAt - a.modifiedAt;
+        return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+      });
+  }, [apkNodes, query, sortBy]);
 
-  if (!isNative) {
-    return (
-      <div className="max-w-[960px] mx-auto px-3 sm:px-5 py-4 space-y-4">
-        <div className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-slate-800 rounded-xl p-5 flex items-start gap-4">
-          <div className="w-11 h-11 rounded-xl bg-blue-50 dark:bg-blue-500/15 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
-            <Smartphone className="w-5 h-5" />
-          </div>
-          <div className="min-w-0">
-            <h2 className="font-display text-[16px] font-semibold text-slate-900 dark:text-white">
-              Device App Manager
-            </h2>
-            <p className="mt-1 text-[13px] text-slate-500 dark:text-slate-400 leading-relaxed">
-              Listing installed user apps and system apps requires the Android APK build. When opened on your phone, you can launch, inspect, back up APKs, and uninstall apps directly here.
-            </p>
-          </div>
-        </div>
-
-        <section className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-          <div className="px-4 py-3 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
-            <h3 className="font-display text-[14px] font-semibold text-slate-900 dark:text-white">
-              APK Packages in Storage
-            </h3>
-            <span className="text-[12px] font-mono tabular-nums text-slate-400 dark:text-slate-500">
-              {filteredApks.length} {filteredApks.length === 1 ? 'package' : 'packages'}
-            </span>
-          </div>
-          {filteredApks.length === 0 ? (
-            <div className="p-8 text-center text-sm text-slate-500 dark:text-slate-400">
-              No `.apk` files found in storage.
-            </div>
-          ) : (
-            <div className="p-3 sm:p-4 grid grid-cols-4 sm:grid-cols-5 md:grid-cols-6 gap-2 sm:gap-3">
-              {filteredApks.map((node) => (
-                <button
-                  key={node.id}
-                  type="button"
-                  onClick={() => onPreviewNode(node)}
-                  className="flex flex-col items-center text-center p-2 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors"
-                >
-                  <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-2xl bg-emerald-50 dark:bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0 mb-1.5">
-                    <Package className="w-6 h-6 sm:w-7 sm:h-7" />
-                  </div>
-                  <div className="text-[11.5px] sm:text-[12.5px] font-medium text-slate-900 dark:text-slate-100 truncate w-full leading-tight">
-                    {node.name}
-                  </div>
-                  <div className="text-[10px] sm:text-[11px] font-mono tabular-nums text-slate-400 dark:text-slate-500 truncate w-full mt-0.5">
-                    {formatBytes(node.size)}
-                  </div>
-                </button>
-              ))}
-            </div>
-          )}
-        </section>
-      </div>
-    );
-  }
+  const totalSize = useMemo(() => {
+    if (tab === 'apks') return filteredApks.reduce((acc, n) => acc + (n.size || 0), 0);
+    return filteredApps.reduce((acc, a) => acc + (a.size || 0), 0);
+  }, [tab, filteredApks, filteredApps]);
 
   return (
     <div className="max-w-[1040px] mx-auto px-3 sm:px-5 py-4 space-y-3">
-      {/* Tabs + Controls */}
+      {/* Combined Apps + APK Files Switcher & Controls */}
       <div className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-slate-800 rounded-xl p-3 space-y-3">
         <div className="flex items-center justify-between gap-2 flex-wrap">
-          <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-800/90">
+          <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-800/90 overflow-x-auto explorer-scroll max-w-full">
             {(
               [
                 { id: 'user', label: 'Installed', count: counts.user },
                 { id: 'system', label: 'System', count: counts.system },
-                { id: 'all', label: 'All', count: counts.all },
+                { id: 'apks', label: 'APK Files', count: counts.apks },
+                { id: 'all', label: 'All Apps', count: counts.all },
               ] as const
             ).map((t) => (
               <button
                 key={t.id}
                 type="button"
                 onClick={() => setTab(t.id)}
-                className={`px-3 py-1.5 rounded-lg text-[12.5px] font-medium transition-colors whitespace-nowrap ${
+                className={`px-3 py-1.5 rounded-lg text-[12.5px] font-medium transition-colors whitespace-nowrap shrink-0 ${
                   tab === t.id
                     ? 'bg-white dark:bg-[#161B22] text-slate-900 dark:text-white shadow-xs'
                     : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
@@ -239,7 +189,7 @@ export const AppsViewer: React.FC<AppsViewerProps> = ({
             <select
               value={sortBy}
               onChange={(e) => setSortBy(e.target.value as AppSort)}
-              aria-label="Sort apps by"
+              aria-label="Sort by"
               className="px-2.5 py-1.5 rounded-lg text-[12.5px] bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-transparent focus:outline-none focus:ring-2 focus:ring-blue-500"
             >
               <option value="name">Sort: Name</option>
@@ -254,14 +204,16 @@ export const AppsViewer: React.FC<AppsViewerProps> = ({
             >
               {viewMode === 'grid' ? <List className="w-4 h-4" /> : <LayoutGrid className="w-4 h-4" />}
             </button>
-            <button
-              type="button"
-              onClick={loadApps}
-              title="Refresh installed apps"
-              className="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
-            >
-              <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
-            </button>
+            {isNative && tab !== 'apks' && (
+              <button
+                type="button"
+                onClick={loadApps}
+                title="Refresh installed apps"
+                className="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+              </button>
+            )}
           </div>
         </div>
 
@@ -272,7 +224,7 @@ export const AppsViewer: React.FC<AppsViewerProps> = ({
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search app name or package…"
+              placeholder={tab === 'apks' ? 'Search APK files…' : 'Search app name or package…'}
               className="w-full pl-9 pr-8 py-2 rounded-xl text-[13px] bg-slate-100 dark:bg-slate-800/80 text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500"
             />
             {query && (
@@ -286,116 +238,195 @@ export const AppsViewer: React.FC<AppsViewerProps> = ({
             )}
           </div>
           <span className="hidden sm:inline text-[12px] font-mono tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
-            {filteredApps.length} apps · {formatBytes(totalSize)}
+            {tab === 'apks' ? `${filteredApks.length} APKs` : `${filteredApps.length} apps`} ·{' '}
+            {formatBytes(totalSize)}
           </span>
         </div>
       </div>
 
-      {error && (
+      {error && tab !== 'apks' && (
         <div className="p-4 rounded-xl bg-red-50 dark:bg-red-500/10 border border-red-200 dark:border-red-500/25 text-sm text-red-700 dark:text-red-300">
           {error}
         </div>
       )}
 
-      {/* App List */}
-      <div className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-        {loading && apps.length === 0 ? (
-          <div className="p-10 text-center text-sm text-slate-500 dark:text-slate-400">
-            Scanning installed apps…
+      {/* APK Files View */}
+      {tab === 'apks' ? (
+        <div className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          {filteredApks.length === 0 ? (
+            <div className="p-10 text-center text-sm text-slate-500 dark:text-slate-400 flex flex-col items-center gap-2">
+              <Package className="w-7 h-7 text-slate-300 dark:text-slate-600" />
+              <span>No `.apk` files found in storage.</span>
+            </div>
+          ) : viewMode === 'grid' ? (
+            <div className="p-2.5 sm:p-4 grid grid-cols-4 sm:grid-cols-5 md:grid-cols-6 xl:grid-cols-7 gap-2 sm:gap-3">
+              {filteredApks.map((node) => (
+                <button
+                  key={node.id}
+                  type="button"
+                  onClick={() => onPreviewNode(node)}
+                  className="flex flex-col items-center text-center p-1.5 sm:p-2.5 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors"
+                >
+                  <div className="mb-1.5">
+                    <FileIcon node={node} size="lg" />
+                  </div>
+                  <div className="text-[11px] sm:text-[12.5px] font-medium text-slate-900 dark:text-slate-100 truncate w-full leading-tight">
+                    {node.name}
+                  </div>
+                  <div className="text-[9.5px] sm:text-[11px] font-mono tabular-nums text-slate-400 dark:text-slate-500 truncate w-full mt-0.5">
+                    {formatBytes(node.size)}
+                  </div>
+                </button>
+              ))}
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
+              {filteredApks.map((node) => (
+                <div
+                  key={node.id}
+                  onClick={() => onPreviewNode(node)}
+                  className="flex items-center gap-3.5 px-4 py-2.5 hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors cursor-pointer"
+                >
+                  <FileIcon node={node} size="md" />
+                  <div className="flex-1 min-w-0">
+                    <div className="text-[14px] font-medium text-slate-900 dark:text-slate-100 truncate">
+                      {node.name}
+                    </div>
+                    <div className="text-[11.5px] font-mono tabular-nums text-slate-500 dark:text-slate-400 truncate">
+                      {formatBytes(node.size)} · {formatDateShort(node.modifiedAt)}
+                    </div>
+                  </div>
+                  <span className="text-[12px] font-semibold text-emerald-600 dark:text-emerald-400 shrink-0">
+                    Install
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : !isNative ? (
+        <div className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-slate-800 rounded-xl p-6 flex items-start gap-4">
+          <div className="w-11 h-11 rounded-xl bg-blue-50 dark:bg-blue-500/15 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
+            <Smartphone className="w-5 h-5" />
           </div>
-        ) : filteredApps.length === 0 ? (
-          <div className="p-10 text-center text-sm text-slate-500 dark:text-slate-400">
-            No matching apps found.
-          </div>
-        ) : viewMode === 'grid' ? (
-          <div className="p-2.5 sm:p-4 grid grid-cols-4 sm:grid-cols-5 md:grid-cols-6 xl:grid-cols-7 gap-2 sm:gap-3">
-            {filteredApps.map((app) => (
+          <div className="min-w-0">
+            <h2 className="font-display text-[15.5px] font-semibold text-slate-900 dark:text-white">
+              Device App Manager
+            </h2>
+            <p className="mt-1 text-[13px] text-slate-500 dark:text-slate-400 leading-relaxed">
+              Installed user and system apps are listed on the Android APK build. Use the{' '}
               <button
-                key={app.packageName}
                 type="button"
-                onClick={() => setSelectedApp(app)}
-                className="flex flex-col items-center text-center p-1.5 sm:p-2.5 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors"
+                onClick={() => setTab('apks')}
+                className="text-blue-600 dark:text-blue-400 font-medium hover:underline"
               >
-                <div className="mb-1.5">
+                APK Files
+              </button>{' '}
+              tab to browse `.apk` packages in storage.
+            </p>
+          </div>
+        </div>
+      ) : (
+        /* Installed / System / All Apps View */
+        <div className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          {loading && apps.length === 0 ? (
+            <div className="p-10 text-center text-sm text-slate-500 dark:text-slate-400">
+              Scanning installed apps…
+            </div>
+          ) : filteredApps.length === 0 ? (
+            <div className="p-10 text-center text-sm text-slate-500 dark:text-slate-400">
+              No matching apps found.
+            </div>
+          ) : viewMode === 'grid' ? (
+            <div className="p-2.5 sm:p-4 grid grid-cols-4 sm:grid-cols-5 md:grid-cols-6 xl:grid-cols-7 gap-2 sm:gap-3">
+              {filteredApps.map((app) => (
+                <button
+                  key={app.packageName}
+                  type="button"
+                  onClick={() => setSelectedApp(app)}
+                  className="flex flex-col items-center text-center p-1.5 sm:p-2.5 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors"
+                >
+                  <div className="mb-1.5">
+                    <AppIconImg
+                      packageName={app.packageName}
+                      label={app.label}
+                      isSystem={app.isSystem}
+                      size="lg"
+                    />
+                  </div>
+                  <div className="text-[11px] sm:text-[12.5px] font-medium text-slate-900 dark:text-slate-100 truncate w-full leading-tight">
+                    {app.label}
+                  </div>
+                  <div className="text-[9.5px] sm:text-[11px] font-mono tabular-nums text-slate-400 dark:text-slate-500 truncate w-full mt-0.5">
+                    {formatBytes(app.size)}
+                  </div>
+                </button>
+              ))}
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
+              {filteredApps.map((app) => (
+                <div
+                  key={app.packageName}
+                  onClick={() => setSelectedApp(app)}
+                  className="flex items-center gap-3.5 px-4 py-2.5 hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors cursor-pointer"
+                >
                   <AppIconImg
                     packageName={app.packageName}
                     label={app.label}
                     isSystem={app.isSystem}
-                    size="lg"
                   />
-                </div>
-                <div className="text-[11px] sm:text-[12.5px] font-medium text-slate-900 dark:text-slate-100 truncate w-full leading-tight">
-                  {app.label}
-                </div>
-                <div className="text-[9.5px] sm:text-[11px] font-mono tabular-nums text-slate-400 dark:text-slate-500 truncate w-full mt-0.5">
-                  {formatBytes(app.size)}
-                </div>
-              </button>
-            ))}
-          </div>
-        ) : (
-          <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
-            {filteredApps.map((app) => (
-              <div
-                key={app.packageName}
-                onClick={() => setSelectedApp(app)}
-                className="flex items-center gap-3.5 px-4 py-2.5 hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors cursor-pointer"
-              >
-                <AppIconImg
-                  packageName={app.packageName}
-                  label={app.label}
-                  isSystem={app.isSystem}
-                />
-                <div className="flex-1 min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="text-[14px] font-medium text-slate-900 dark:text-slate-100 truncate">
-                      {app.label}
-                    </span>
-                    <span className="text-[11px] font-mono text-slate-400 dark:text-slate-500 shrink-0">
-                      v{app.versionName || '1.0'}
-                    </span>
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[14px] font-medium text-slate-900 dark:text-slate-100 truncate">
+                        {app.label}
+                      </span>
+                      <span className="text-[11px] font-mono text-slate-400 dark:text-slate-500 shrink-0">
+                        v{app.versionName || '1.0'}
+                      </span>
+                    </div>
+                    <div className="text-[11.5px] font-mono tabular-nums text-slate-500 dark:text-slate-400 truncate">
+                      {formatBytes(app.size)} · {app.packageName}
+                    </div>
                   </div>
-                  <div className="text-[11.5px] font-mono tabular-nums text-slate-500 dark:text-slate-400 truncate">
-                    {formatBytes(app.size)} · {app.packageName}
-                  </div>
-                </div>
-                <div className="flex items-center gap-1 shrink-0">
-                  {app.canLaunch && (
+                  <div className="flex items-center gap-1 shrink-0">
+                    {app.canLaunch && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          const res = launchNativeApp(app.packageName);
+                          if (!res.ok) onNotify(res.error || 'Could not launch app');
+                        }}
+                        title="Open app"
+                        className="px-2.5 py-1.5 rounded-lg text-[12px] font-medium text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-500/15"
+                      >
+                        Open
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
-                        const res = launchNativeApp(app.packageName);
-                        if (!res.ok) onNotify(res.error || 'Could not launch app');
+                        const res = backupNativeAppApk(app.packageName);
+                        if (res.ok) {
+                          onNotify(`Backed up APK to Download/AppBackups`);
+                        } else {
+                          onNotify(res.error || 'Backup failed');
+                        }
                       }}
-                      title="Open app"
-                      className="px-2.5 py-1.5 rounded-lg text-[12px] font-medium text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-500/15"
+                      title="Backup APK to Download/AppBackups"
+                      className="p-2 rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
                     >
-                      Open
+                      <Save className="w-4 h-4" />
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      const res = backupNativeAppApk(app.packageName);
-                      if (res.ok) {
-                        onNotify(`Backed up APK to Download/AppBackups`);
-                      } else {
-                        onNotify(res.error || 'Backup failed');
-                      }
-                    }}
-                    title="Backup APK to Download/AppBackups"
-                    className="p-2 rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
-                  >
-                    <Download className="w-4 h-4" />
-                  </button>
+                  </div>
                 </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* App Detail Modal */}
       {selectedApp && (
@@ -483,7 +514,7 @@ export const AppsViewer: React.FC<AppsViewerProps> = ({
                 }}
                 className="min-h-[42px] flex items-center justify-center gap-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200 text-[13px] font-medium hover:bg-slate-200 dark:hover:bg-slate-700"
               >
-                <Download className="w-4 h-4" />
+                <Save className="w-4 h-4" />
                 <span>Backup APK</span>
               </button>
               <button
