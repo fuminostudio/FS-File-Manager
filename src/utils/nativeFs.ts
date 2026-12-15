@@ -41,6 +41,9 @@ export interface NativePermissionBridge {
   extractZipEntryToCache?: (zipPath: string, entryName: string) => string;
   analyzeFolder?: (dirPath: string) => string;
   shareFiles?: (pathsJson: string) => string;
+  getApkInfo?: (filePath: string) => string;
+  getZipApkInfo?: (zipPath: string, entryName: string) => string;
+  extractZipEntriesToDir?: (zipPath: string, entryPathsJson: string, destDirPath: string) => string;
 }
 
 declare global {
@@ -107,6 +110,21 @@ interface NativeResult<T = unknown> {
   needsPermission?: boolean;
   purged?: number;
   id?: string;
+  info?: NativeApkInfo;
+  cachedPath?: string;
+  count?: number;
+}
+
+export interface NativeApkInfo {
+  label: string;
+  packageName: string;
+  versionName: string;
+  versionCode: number;
+  minSdk?: string;
+  targetSdk?: string;
+  size: number;
+  modifiedAt: number;
+  permissions: string[];
 }
 
 export interface NativeRecycleEntry {
@@ -385,6 +403,38 @@ export function extractNativeZipEntryToCache(
 ): { ok: boolean; path?: string; error?: string } {
   const res = parseResult(window.FSNativeBridge?.extractZipEntryToCache?.(zipPath, entryName));
   return { ok: res.ok, path: res.path, error: res.error };
+}
+
+export function getNativeApkInfo(filePath: string): {
+  ok: boolean;
+  info?: NativeApkInfo;
+  error?: string;
+} {
+  const res = parseResult(window.FSNativeBridge?.getApkInfo?.(filePath));
+  return { ok: res.ok, info: res.info, error: res.error };
+}
+
+export function getNativeZipApkInfo(
+  zipPath: string,
+  entryName: string
+): { ok: boolean; info?: NativeApkInfo; cachedPath?: string; error?: string } {
+  const res = parseResult(window.FSNativeBridge?.getZipApkInfo?.(zipPath, entryName));
+  return { ok: res.ok, info: res.info, cachedPath: res.cachedPath, error: res.error };
+}
+
+export function extractNativeZipEntriesToDir(
+  zipPath: string,
+  entryPaths: string[],
+  destDirPath: string
+): { ok: boolean; count?: number; error?: string } {
+  const res = parseResult(
+    window.FSNativeBridge?.extractZipEntriesToDir?.(
+      zipPath,
+      JSON.stringify(entryPaths),
+      destDirPath
+    )
+  );
+  return { ok: res.ok, count: res.count, error: res.error };
 }
 
 export function analyzeNativeFolder(dirPath: string): FolderAnalyzeResult {

@@ -3,6 +3,8 @@ import {
   Download,
   ExternalLink,
   Info,
+  LayoutGrid,
+  List,
   Package,
   RefreshCw,
   Search,
@@ -33,17 +35,20 @@ interface AppsViewerProps {
 type AppTab = 'user' | 'system' | 'all';
 type AppSort = 'name' | 'size' | 'updated';
 
-const AppIconImg: React.FC<{ packageName: string; label: string; isSystem: boolean }> = ({
-  packageName,
-  label,
-  isSystem,
-}) => {
+const AppIconImg: React.FC<{
+  packageName: string;
+  label: string;
+  isSystem: boolean;
+  size?: 'md' | 'lg';
+}> = ({ packageName, label, isSystem, size = 'md' }) => {
   const [failed, setFailed] = useState(false);
   const url = useMemo(() => getNativeAppIconUrl(packageName), [packageName]);
 
   useEffect(() => {
     setFailed(false);
   }, [url]);
+
+  const sizeCls = size === 'lg' ? 'w-12 h-12 sm:w-14 sm:h-14 rounded-2xl' : 'w-11 h-11 rounded-xl';
 
   if (url && !failed) {
     return (
@@ -53,14 +58,16 @@ const AppIconImg: React.FC<{ packageName: string; label: string; isSystem: boole
         loading="lazy"
         decoding="async"
         onError={() => setFailed(true)}
-        className="w-11 h-11 rounded-xl object-contain shrink-0 bg-slate-100 dark:bg-slate-800/70"
+        className={`${sizeCls} object-contain shrink-0 bg-slate-100 dark:bg-slate-800/70`}
       />
     );
   }
 
   return (
     <div
-      className={`w-11 h-11 rounded-xl flex items-center justify-center shrink-0 font-display font-bold text-[16px] ${
+      className={`${sizeCls} flex items-center justify-center shrink-0 font-display font-bold ${
+        size === 'lg' ? 'text-[18px]' : 'text-[16px]'
+      } ${
         isSystem
           ? 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
           : 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
@@ -79,6 +86,7 @@ export const AppsViewer: React.FC<AppsViewerProps> = ({
   const isNative = isNativeAndroidEnv() && typeof window.FSNativeBridge?.listInstalledApps === 'function';
   const [tab, setTab] = useState<AppTab>('user');
   const [sortBy, setSortBy] = useState<AppSort>('name');
+  const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
   const [query, setQuery] = useState('');
   const [apps, setApps] = useState<InstalledAppInfo[]>([]);
   const [loading, setLoading] = useState(false);
@@ -172,26 +180,22 @@ export const AppsViewer: React.FC<AppsViewerProps> = ({
               No `.apk` files found in storage.
             </div>
           ) : (
-            <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
+            <div className="p-3 sm:p-4 grid grid-cols-4 sm:grid-cols-5 md:grid-cols-6 gap-2 sm:gap-3">
               {filteredApks.map((node) => (
                 <button
                   key={node.id}
                   type="button"
                   onClick={() => onPreviewNode(node)}
-                  className="w-full px-4 py-3 flex items-center gap-3.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors"
+                  className="flex flex-col items-center text-center p-2 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors"
                 >
-                  <div className="w-10 h-10 rounded-xl bg-emerald-50 dark:bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
-                    <Package className="w-5 h-5" />
+                  <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-2xl bg-emerald-50 dark:bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0 mb-1.5">
+                    <Package className="w-6 h-6 sm:w-7 sm:h-7" />
                   </div>
-                  <div className="flex-1 min-w-0">
-                    <div className="text-[14px] font-medium text-slate-900 dark:text-slate-100 truncate">
-                      {node.name}
-                    </div>
-                    <div className="text-[12px] font-mono tabular-nums text-slate-500 dark:text-slate-400 truncate">
-                      {formatBytes(node.size)}
-                      {node.apkMeta?.versionName ? ` · v${node.apkMeta.versionName}` : ''}
-                      {node.apkMeta?.packageName ? ` · ${node.apkMeta.packageName}` : ''}
-                    </div>
+                  <div className="text-[11.5px] sm:text-[12.5px] font-medium text-slate-900 dark:text-slate-100 truncate w-full leading-tight">
+                    {node.name}
+                  </div>
+                  <div className="text-[10px] sm:text-[11px] font-mono tabular-nums text-slate-400 dark:text-slate-500 truncate w-full mt-0.5">
+                    {formatBytes(node.size)}
                   </div>
                 </button>
               ))}
@@ -244,6 +248,14 @@ export const AppsViewer: React.FC<AppsViewerProps> = ({
             </select>
             <button
               type="button"
+              onClick={() => setViewMode((v) => (v === 'grid' ? 'list' : 'grid'))}
+              title={viewMode === 'grid' ? 'Switch to list view' : 'Switch to grid view'}
+              className="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              {viewMode === 'grid' ? <List className="w-4 h-4" /> : <LayoutGrid className="w-4 h-4" />}
+            </button>
+            <button
+              type="button"
               onClick={loadApps}
               title="Refresh installed apps"
               className="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
@@ -294,6 +306,32 @@ export const AppsViewer: React.FC<AppsViewerProps> = ({
         ) : filteredApps.length === 0 ? (
           <div className="p-10 text-center text-sm text-slate-500 dark:text-slate-400">
             No matching apps found.
+          </div>
+        ) : viewMode === 'grid' ? (
+          <div className="p-2.5 sm:p-4 grid grid-cols-4 sm:grid-cols-5 md:grid-cols-6 xl:grid-cols-7 gap-2 sm:gap-3">
+            {filteredApps.map((app) => (
+              <button
+                key={app.packageName}
+                type="button"
+                onClick={() => setSelectedApp(app)}
+                className="flex flex-col items-center text-center p-1.5 sm:p-2.5 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors"
+              >
+                <div className="mb-1.5">
+                  <AppIconImg
+                    packageName={app.packageName}
+                    label={app.label}
+                    isSystem={app.isSystem}
+                    size="lg"
+                  />
+                </div>
+                <div className="text-[11px] sm:text-[12.5px] font-medium text-slate-900 dark:text-slate-100 truncate w-full leading-tight">
+                  {app.label}
+                </div>
+                <div className="text-[9.5px] sm:text-[11px] font-mono tabular-nums text-slate-400 dark:text-slate-500 truncate w-full mt-0.5">
+                  {formatBytes(app.size)}
+                </div>
+              </button>
+            ))}
           </div>
         ) : (
           <div className="divide-y divide-slate-100 dark:divide-slate-800/80">

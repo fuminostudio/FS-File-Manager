@@ -1,8 +1,12 @@
 import React, { useEffect, useState } from 'react';
+import JSZip from 'jszip';
 import {
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Folder,
+  Package,
+  Shield,
   X,
 } from 'lucide-react';
 import { FileNode } from '../types/fs';
@@ -10,9 +14,21 @@ import { getBlob } from '../db/storage';
 import {
   buildNodePath,
   computeSha256Hex,
+  detectCategory,
   formatBytes,
   formatDateExact,
+  getExtension,
+  isKnownZipExtension,
+  isTextEditable,
 } from '../utils/format';
+import {
+  getNativeApkIconUrl,
+  getNativeApkInfo,
+  getNativeMediaUrl,
+  listNativeZipEntries,
+  NativeApkInfo,
+  readNativeTextFile,
+} from '../utils/nativeFs';
 
 /* ----------------------------- Create Modal ----------------------------- */
 interface CreateModalProps {
@@ -380,12 +396,48 @@ export const FolderPickerModal: React.FC<FolderPickerModalProps> = ({
   );
 };
 
-/* ------------------------- Properties Slide-Over Drawer ------------------------- */
+/* ------------------------- Properties Popup Modal ------------------------- */
 interface PropertiesDrawerProps {
   node: FileNode | null;
   allNodes: FileNode[];
   nodesById: Record<string, FileNode>;
   onClose: () => void;
+}
+
+interface RichFileDetails {
+  dimensions?: string;
+  aspectRatio?: string;
+  megapixels?: string;
+  durationSec?: number;
+  bitrateLabel?: string;
+  lineCount?: number;
+  wordCount?: number;
+  charCount?: number;
+  encoding?: string;
+  archiveFiles?: number;
+  archiveFolders?: number;
+  archiveUncompressed?: number;
+  archiveSavedPct?: number;
+  apkInfo?: NativeApkInfo;
+}
+
+function formatDurationSec(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return '—';
+  const total = Math.round(sec);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function computeAspectRatio(w: number, h: number): string {
+  const gcd = (a: number, b: number): number => (b === 0 ? a : gcd(b, a % b));
+  const d = gcd(Math.round(w), Math.round(h)) || 1;
+  const rw = Math.round(w / d);
+  const rh = Math.round(h / d);
+  if (rw <= 32 && rh <= 32) return `${rw}:${rh}`;
+  return `${(w / h).toFixed(2)}:1`;
 }
 
 export const PropertiesDrawer: React.FC<PropertiesDrawerProps> = ({
@@ -395,25 +447,255 @@ export const PropertiesDrawer: React.FC<PropertiesDrawerProps> = ({
   onClose,
 }) => {
   const [sha256, setSha256] = useState<string>('');
+  const [details, setDetails] = useState<RichFileDetails>({});
+  const [apkIconFailed, setApkIconFailed] = useState(false);
+  const [permsOpen, setPermsOpen] = useState(false);
 
   useEffect(() => {
     setSha256('');
-    if (!node || node.kind !== 'file' || !node.hasBlob) return;
+    setDetails({});
+    setApkIconFailed(false);
+    setPermsOpen(false);
+    if (!node || node.kind !== 'file') return;
+
     let cancelled = false;
-    getBlob(node.id).then((blob) => {
-      if (!blob || cancelled) return;
-      computeSha256Hex(blob).then((hex) => {
-        if (!cancelled) setSha256(hex);
+    let objectUrl: string | null = null;
+    const ext = getExtension(node.name);
+    const cat = node.category || detectCategory(node.name, node.mimeType);
+
+    // SHA-256 checksum for stored web blobs
+    if (node.hasBlob) {
+      getBlob(node.id).then((blob) => {
+        if (!blob || cancelled) return;
+        computeSha256Hex(blob).then((hex) => {
+          if (!cancelled) setSha256(hex);
+        });
       });
-    });
+    }
+
+    const resolveMediaUrl = async (): Promise<string | null> => {
+      if (node.nativePath) {
+        const u = getNativeMediaUrl(node.nativePath);
+        if (u) return u;
+      }
+      if (node.previewUrl) return node.previewUrl;
+      if (node.hasBlob) {
+        const blob = await getBlob(node.id);
+        if (blob) {
+          objectUrl = URL.createObjectURL(blob);
+          return objectUrl;
+        }
+      }
+      return null;
+    };
+
+    const probe = async () => {
+      // APK package metadata
+      if (ext === 'apk' && node.nativePath) {
+        const res = getNativeApkInfo(node.nativePath);
+        if (!cancelled && res.ok && res.info) {
+          setDetails((prev) => ({ ...prev, apkInfo: res.info }));
+        }
+        return;
+      }
+
+      // Archive / ZIP metadata
+      if (node.isZipLike || isKnownZipExtension(node.name)) {
+        if (node.nativePath) {
+          const res = listNativeZipEntries(node.nativePath);
+          if (!cancelled && res.ok) {
+            let files = 0;
+            let folders = 0;
+            let uncompressed = 0;
+            for (const e of res.entries) {
+              if (e.isDir) folders++;
+              else {
+                files++;
+                uncompressed += Number(e.size) || 0;
+              }
+            }
+            const savedPct =
+              uncompressed > 0 && node.size > 0
+                ? Math.round(((uncompressed - node.size) / uncompressed) * 100)
+                : undefined;
+            setDetails((prev) => ({
+              ...prev,
+              archiveFiles: files,
+              archiveFolders: folders,
+              archiveUncompressed: uncompressed,
+              archiveSavedPct: savedPct,
+            }));
+          }
+          return;
+        }
+        if (node.hasBlob) {
+          const blob = await getBlob(node.id);
+          if (blob && !cancelled) {
+            try {
+              const zip = await JSZip.loadAsync(blob);
+              let files = 0;
+              let folders = 0;
+              let uncompressed = 0;
+              zip.forEach((_p, obj) => {
+                if (obj.dir) folders++;
+                else {
+                  files++;
+                  uncompressed +=
+                    (obj as unknown as { _data?: { uncompressedSize?: number } })._data
+                      ?.uncompressedSize || 0;
+                }
+              });
+              const savedPct =
+                uncompressed > 0 && node.size > 0
+                  ? Math.round(((uncompressed - node.size) / uncompressed) * 100)
+                  : undefined;
+              if (!cancelled) {
+                setDetails((prev) => ({
+                  ...prev,
+                  archiveFiles: files,
+                  archiveFolders: folders,
+                  archiveUncompressed: uncompressed,
+                  archiveSavedPct: savedPct,
+                }));
+              }
+            } catch {
+              // ignore invalid zip
+            }
+          }
+        }
+        return;
+      }
+
+      // Image dimensions / aspect ratio / megapixels
+      if (cat === 'images') {
+        const url = await resolveMediaUrl();
+        if (!url || cancelled) return;
+        const img = new Image();
+        img.onload = () => {
+          if (cancelled || !img.naturalWidth || !img.naturalHeight) return;
+          const w = img.naturalWidth;
+          const h = img.naturalHeight;
+          const mp = (w * h) / 1_000_000;
+          setDetails((prev) => ({
+            ...prev,
+            dimensions: `${w} × ${h} px`,
+            aspectRatio: computeAspectRatio(w, h),
+            megapixels: `${mp >= 1 ? mp.toFixed(1) : mp.toFixed(2)} MP`,
+          }));
+        };
+        img.src = url;
+        return;
+      }
+
+      // Video duration, resolution, bitrate
+      if (cat === 'videos') {
+        const url = await resolveMediaUrl();
+        if (!url || cancelled) return;
+        const video = document.createElement('video');
+        video.preload = 'metadata';
+        video.muted = true;
+        video.onloadedmetadata = () => {
+          if (cancelled) return;
+          const dur = Number.isFinite(video.duration) ? video.duration : 0;
+          const bitrateKbps = dur > 0 && node.size > 0 ? Math.round((node.size * 8) / dur / 1000) : 0;
+          setDetails((prev) => ({
+            ...prev,
+            dimensions:
+              video.videoWidth && video.videoHeight
+                ? `${video.videoWidth} × ${video.videoHeight} px`
+                : prev.dimensions,
+            aspectRatio:
+              video.videoWidth && video.videoHeight
+                ? computeAspectRatio(video.videoWidth, video.videoHeight)
+                : prev.aspectRatio,
+            durationSec: dur > 0 ? dur : undefined,
+            bitrateLabel:
+              bitrateKbps >= 1000
+                ? `${(bitrateKbps / 1000).toFixed(2)} Mbps`
+                : bitrateKbps > 0
+                  ? `${bitrateKbps} kbps`
+                  : undefined,
+          }));
+          video.src = '';
+        };
+        video.src = url;
+        return;
+      }
+
+      // Audio duration & estimated bitrate
+      if (cat === 'audio') {
+        const url = await resolveMediaUrl();
+        if (!url || cancelled) return;
+        const audio = document.createElement('audio');
+        audio.preload = 'metadata';
+        audio.onloadedmetadata = () => {
+          if (cancelled) return;
+          const dur = Number.isFinite(audio.duration) ? audio.duration : 0;
+          const bitrateKbps = dur > 0 && node.size > 0 ? Math.round((node.size * 8) / dur / 1000) : 0;
+          setDetails((prev) => ({
+            ...prev,
+            durationSec: dur > 0 ? dur : undefined,
+            bitrateLabel: bitrateKbps > 0 ? `${bitrateKbps} kbps` : undefined,
+          }));
+          audio.src = '';
+        };
+        audio.src = url;
+        return;
+      }
+
+      // Text / code / HTML stats
+      if (isTextEditable(node) && node.size <= 2 * 1024 * 1024) {
+        let text: string | null = null;
+        if (typeof node.textContent === 'string') {
+          text = node.textContent;
+        } else if (node.nativePath) {
+          const res = readNativeTextFile(node.nativePath, 2 * 1024 * 1024);
+          if (res.ok) text = res.content;
+        } else if (node.hasBlob) {
+          const blob = await getBlob(node.id);
+          if (blob) text = await blob.text();
+        }
+        if (!cancelled && text !== null) {
+          const lines = text.length === 0 ? 0 : text.split(/\r\n|\r|\n/).length;
+          const words = text.trim() ? text.trim().split(/\s+/).length : 0;
+          setDetails((prev) => ({
+            ...prev,
+            lineCount: lines,
+            wordCount: words,
+            charCount: text!.length,
+            encoding: 'UTF-8',
+          }));
+        }
+      }
+    };
+
+    const timer = window.setTimeout(() => {
+      void probe();
+    }, 15);
+
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [node?.id, node?.hasBlob]);
+  }, [node?.id, node?.hasBlob, node?.nativePath]);
 
   if (!node) return null;
 
   const fullPath = buildNodePath(node.id, nodesById);
+  const ext = node.kind === 'file' ? getExtension(node.name) : '';
+  const cat = node.kind === 'file' ? node.category || detectCategory(node.name, node.mimeType) : null;
+  const apkIconUrl = ext === 'apk' && node.nativePath ? getNativeApkIconUrl(node.nativePath) : null;
+  const apkMeta = details.apkInfo || (node.apkMeta ? {
+    label: node.name.replace(/\.apk$/i, ''),
+    packageName: node.apkMeta.packageName,
+    versionName: node.apkMeta.versionName,
+    versionCode: node.apkMeta.versionCode,
+    minSdk: node.apkMeta.minSdk,
+    size: node.size,
+    modifiedAt: node.modifiedAt,
+    permissions: node.apkMeta.permissions,
+  } : null);
 
   let folderFiles = 0;
   let folderSubfolders = 0;
@@ -447,7 +729,7 @@ export const PropertiesDrawer: React.FC<PropertiesDrawerProps> = ({
         aria-modal="true"
         aria-label="File properties"
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-md max-h-[85vh] bg-white dark:bg-[#161B22] border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl flex flex-col overflow-hidden"
+        className="w-full max-w-md max-h-[86vh] bg-white dark:bg-[#161B22] border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl flex flex-col overflow-hidden"
       >
         <div className="h-14 px-5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between shrink-0">
           <h2 className="font-display text-[15px] font-semibold text-slate-900 dark:text-white">
@@ -462,10 +744,27 @@ export const PropertiesDrawer: React.FC<PropertiesDrawerProps> = ({
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto explorer-scroll p-5 space-y-5 text-[13.5px]">
-          <div>
-            <div className="text-[11.5px] text-slate-400 dark:text-slate-500 mb-1">Name</div>
-            <div className="font-medium text-slate-900 dark:text-white break-all">{node.name}</div>
+        <div className="flex-1 overflow-y-auto explorer-scroll p-5 space-y-4 text-[13.5px]">
+          {/* Header identity row */}
+          <div className="flex items-center gap-3">
+            {ext === 'apk' && (
+              apkIconUrl && !apkIconFailed ? (
+                <img
+                  src={apkIconUrl}
+                  alt={node.name}
+                  onError={() => setApkIconFailed(true)}
+                  className="w-11 h-11 rounded-xl object-contain bg-slate-100 dark:bg-slate-800 p-0.5 shrink-0"
+                />
+              ) : (
+                <div className="w-11 h-11 rounded-xl bg-emerald-50 dark:bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+                  <Package className="w-6 h-6" />
+                </div>
+              )
+            )}
+            <div className="min-w-0 flex-1">
+              <div className="text-[11.5px] text-slate-400 dark:text-slate-500 mb-0.5">Name</div>
+              <div className="font-medium text-slate-900 dark:text-white break-all">{node.name}</div>
+            </div>
           </div>
 
           <div>
@@ -478,38 +777,229 @@ export const PropertiesDrawer: React.FC<PropertiesDrawerProps> = ({
           <div className="grid grid-cols-2 gap-4 pt-3 border-t border-slate-100 dark:border-slate-800">
             <div>
               <div className="text-[11.5px] text-slate-400 dark:text-slate-500 mb-0.5">Type</div>
-              <div className="text-slate-800 dark:text-slate-200">
+              <div className="text-slate-800 dark:text-slate-200 break-all text-[12.5px]">
                 {node.kind === 'folder' ? 'Folder' : node.mimeType}
               </div>
             </div>
             <div>
               <div className="text-[11.5px] text-slate-400 dark:text-slate-500 mb-0.5">Size</div>
-              <div className="font-mono tabular-nums text-slate-800 dark:text-slate-200">
+              <div className="font-mono tabular-nums text-slate-800 dark:text-slate-200 text-[12.5px]">
                 {node.kind === 'folder'
                   ? formatBytes(folderSize)
                   : `${formatBytes(node.size)} (${node.size.toLocaleString()} B)`}
               </div>
             </div>
+            {ext && (
+              <div>
+                <div className="text-[11.5px] text-slate-400 dark:text-slate-500 mb-0.5">Extension</div>
+                <div className="font-mono text-slate-800 dark:text-slate-200 uppercase text-[12.5px]">
+                  .{ext}
+                </div>
+              </div>
+            )}
+            <div>
+              <div className="text-[11.5px] text-slate-400 dark:text-slate-500 mb-0.5">Volume</div>
+              <div className="text-slate-800 dark:text-slate-200 text-[12.5px]">
+                {node.volumeId === 'sdcard' ? 'SD Card' : 'Internal Storage'}
+              </div>
+            </div>
           </div>
 
+          {/* Folder details */}
           {node.kind === 'folder' && (
-            <div className="pt-3 border-t border-slate-100 dark:border-slate-800">
-              <div className="text-[11.5px] text-slate-400 dark:text-slate-500 mb-0.5">Contains</div>
-              <div className="font-mono tabular-nums text-slate-800 dark:text-slate-200">
-                {folderFiles} {folderFiles === 1 ? 'file' : 'files'}, {folderSubfolders}{' '}
-                {folderSubfolders === 1 ? 'folder' : 'folders'}
+            <div className="grid grid-cols-2 gap-4 pt-3 border-t border-slate-100 dark:border-slate-800">
+              <div>
+                <div className="text-[11.5px] text-slate-400 dark:text-slate-500 mb-0.5">Contains</div>
+                <div className="font-mono tabular-nums text-slate-800 dark:text-slate-200 text-[12.5px]">
+                  {folderFiles} {folderFiles === 1 ? 'file' : 'files'}, {folderSubfolders}{' '}
+                  {folderSubfolders === 1 ? 'folder' : 'folders'}
+                </div>
               </div>
+              {typeof node.itemCount === 'number' && node.itemCount >= 0 && (
+                <div>
+                  <div className="text-[11.5px] text-slate-400 dark:text-slate-500 mb-0.5">Direct Items</div>
+                  <div className="font-mono tabular-nums text-slate-800 dark:text-slate-200 text-[12.5px]">
+                    {node.itemCount} total{typeof node.visibleItemCount === 'number' ? ` (${node.visibleItemCount} visible)` : ''}
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
-          {node.dimensions && (
-            <div className="pt-3 border-t border-slate-100 dark:border-slate-800">
-              <div className="text-[11.5px] text-slate-400 dark:text-slate-500 mb-0.5">
-                Dimensions
+          {/* Image / Video details */}
+          {(details.dimensions || node.dimensions || details.durationSec || node.durationLabel || details.bitrateLabel) && (
+            <div className="grid grid-cols-2 gap-4 pt-3 border-t border-slate-100 dark:border-slate-800">
+              {(details.dimensions || node.dimensions) && (
+                <div>
+                  <div className="text-[11.5px] text-slate-400 dark:text-slate-500 mb-0.5">
+                    {cat === 'videos' ? 'Resolution' : 'Dimensions'}
+                  </div>
+                  <div className="font-mono tabular-nums text-slate-800 dark:text-slate-200 text-[12.5px]">
+                    {details.dimensions || node.dimensions}
+                  </div>
+                </div>
+              )}
+              {details.aspectRatio && (
+                <div>
+                  <div className="text-[11.5px] text-slate-400 dark:text-slate-500 mb-0.5">Aspect Ratio</div>
+                  <div className="font-mono tabular-nums text-slate-800 dark:text-slate-200 text-[12.5px]">
+                    {details.aspectRatio}
+                  </div>
+                </div>
+              )}
+              {details.megapixels && (
+                <div>
+                  <div className="text-[11.5px] text-slate-400 dark:text-slate-500 mb-0.5">Megapixels</div>
+                  <div className="font-mono tabular-nums text-slate-800 dark:text-slate-200 text-[12.5px]">
+                    {details.megapixels}
+                  </div>
+                </div>
+              )}
+              {(details.durationSec || node.durationLabel) && (
+                <div>
+                  <div className="text-[11.5px] text-slate-400 dark:text-slate-500 mb-0.5">Duration</div>
+                  <div className="font-mono tabular-nums text-slate-800 dark:text-slate-200 text-[12.5px]">
+                    {details.durationSec ? formatDurationSec(details.durationSec) : node.durationLabel}
+                  </div>
+                </div>
+              )}
+              {details.bitrateLabel && (
+                <div>
+                  <div className="text-[11.5px] text-slate-400 dark:text-slate-500 mb-0.5">Est. Bitrate</div>
+                  <div className="font-mono tabular-nums text-slate-800 dark:text-slate-200 text-[12.5px]">
+                    {details.bitrateLabel}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Text / Code / Document stats */}
+          {details.lineCount !== undefined && (
+            <div className="grid grid-cols-2 gap-4 pt-3 border-t border-slate-100 dark:border-slate-800">
+              <div>
+                <div className="text-[11.5px] text-slate-400 dark:text-slate-500 mb-0.5">Lines</div>
+                <div className="font-mono tabular-nums text-slate-800 dark:text-slate-200 text-[12.5px]">
+                  {details.lineCount.toLocaleString()}
+                </div>
               </div>
-              <div className="font-mono tabular-nums text-slate-800 dark:text-slate-200">
-                {node.dimensions}
+              <div>
+                <div className="text-[11.5px] text-slate-400 dark:text-slate-500 mb-0.5">Words</div>
+                <div className="font-mono tabular-nums text-slate-800 dark:text-slate-200 text-[12.5px]">
+                  {details.wordCount?.toLocaleString()}
+                </div>
               </div>
+              <div>
+                <div className="text-[11.5px] text-slate-400 dark:text-slate-500 mb-0.5">Characters</div>
+                <div className="font-mono tabular-nums text-slate-800 dark:text-slate-200 text-[12.5px]">
+                  {details.charCount?.toLocaleString()}
+                </div>
+              </div>
+              {details.encoding && (
+                <div>
+                  <div className="text-[11.5px] text-slate-400 dark:text-slate-500 mb-0.5">Encoding</div>
+                  <div className="font-mono text-slate-800 dark:text-slate-200 text-[12.5px]">
+                    {details.encoding}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Archive / ZIP stats */}
+          {details.archiveFiles !== undefined && (
+            <div className="grid grid-cols-2 gap-4 pt-3 border-t border-slate-100 dark:border-slate-800">
+              <div>
+                <div className="text-[11.5px] text-slate-400 dark:text-slate-500 mb-0.5">Contents</div>
+                <div className="font-mono tabular-nums text-slate-800 dark:text-slate-200 text-[12.5px]">
+                  {details.archiveFiles} files, {details.archiveFolders || 0} folders
+                </div>
+              </div>
+              <div>
+                <div className="text-[11.5px] text-slate-400 dark:text-slate-500 mb-0.5">Uncompressed</div>
+                <div className="font-mono tabular-nums text-slate-800 dark:text-slate-200 text-[12.5px]">
+                  {formatBytes(details.archiveUncompressed || 0)}
+                </div>
+              </div>
+              {details.archiveSavedPct !== undefined && details.archiveSavedPct > 0 && (
+                <div>
+                  <div className="text-[11.5px] text-slate-400 dark:text-slate-500 mb-0.5">Compression</div>
+                  <div className="font-mono tabular-nums text-emerald-700 dark:text-emerald-400 text-[12.5px]">
+                    {details.archiveSavedPct}% smaller
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* APK package metadata */}
+          {apkMeta && (
+            <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-3">
+              <div className="grid grid-cols-2 gap-4">
+                <div>
+                  <div className="text-[11.5px] text-slate-400 dark:text-slate-500 mb-0.5">App Label</div>
+                  <div className="text-slate-800 dark:text-slate-200 text-[12.5px] truncate">
+                    {apkMeta.label}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[11.5px] text-slate-400 dark:text-slate-500 mb-0.5">Version</div>
+                  <div className="font-mono text-slate-800 dark:text-slate-200 text-[12.5px]">
+                    {apkMeta.versionName} ({apkMeta.versionCode})
+                  </div>
+                </div>
+                <div className="col-span-2">
+                  <div className="text-[11.5px] text-slate-400 dark:text-slate-500 mb-0.5">Package Name</div>
+                  <div className="font-mono text-slate-800 dark:text-slate-200 text-[12px] break-all">
+                    {apkMeta.packageName}
+                  </div>
+                </div>
+                {apkMeta.minSdk && (
+                  <div>
+                    <div className="text-[11.5px] text-slate-400 dark:text-slate-500 mb-0.5">Min SDK</div>
+                    <div className="font-mono text-slate-800 dark:text-slate-200 text-[12.5px]">
+                      {apkMeta.minSdk}
+                    </div>
+                  </div>
+                )}
+                {'targetSdk' in apkMeta && apkMeta.targetSdk && (
+                  <div>
+                    <div className="text-[11.5px] text-slate-400 dark:text-slate-500 mb-0.5">Target SDK</div>
+                    <div className="font-mono text-slate-800 dark:text-slate-200 text-[12.5px]">
+                      {apkMeta.targetSdk}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {apkMeta.permissions && apkMeta.permissions.length > 0 && (
+                <div>
+                  <button
+                    type="button"
+                    onClick={() => setPermsOpen((v) => !v)}
+                    className="w-full flex items-center justify-between text-left py-1 text-[12.5px] font-medium text-slate-800 dark:text-slate-200"
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      <Shield className="w-3.5 h-3.5 text-slate-400" />
+                      Permissions ({apkMeta.permissions.length})
+                    </span>
+                    {permsOpen ? (
+                      <ChevronUp className="w-4 h-4 text-slate-400" />
+                    ) : (
+                      <ChevronDown className="w-4 h-4 text-slate-400" />
+                    )}
+                  </button>
+                  {permsOpen && (
+                    <div className="mt-1.5 max-h-36 overflow-y-auto explorer-scroll space-y-1 bg-slate-50 dark:bg-slate-900/70 border border-slate-200/80 dark:border-slate-800 rounded-lg p-2.5">
+                      {apkMeta.permissions.map((perm) => (
+                        <div key={perm} className="text-[11px] font-mono text-slate-600 dark:text-slate-300 truncate">
+                          {perm.split('.').pop()}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
 

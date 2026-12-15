@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import JSZip from 'jszip';
 import {
   Archive,
   ClipboardCopy,
+  ClipboardList,
   ClipboardPaste,
   Columns2,
   Edit3,
@@ -22,6 +24,7 @@ import {
 } from 'lucide-react';
 import {
   AppSettings,
+  ClipboardEntry,
   ClipboardState,
   FileCategory,
   FileNode,
@@ -67,6 +70,8 @@ import { AppsViewer } from './components/AppsViewer';
 import { ToolId, ToolsHub } from './components/ToolsHub';
 import { ZipBrowserModal } from './components/ZipBrowserModal';
 import { FolderAnalyzerModal } from './components/FolderAnalyzerModal';
+import { ApkInstallModal, ApkPromptTarget } from './components/ApkInstallModal';
+import { ClipboardDrawer } from './components/ClipboardDrawer';
 import {
   ConfirmModal,
   CreateModal,
@@ -83,8 +88,8 @@ import {
   deleteNativeRecycleBinItem,
   emptyNativeRecycleBin,
   entryToFileNode,
+  extractNativeZipEntriesToDir,
   getNativeStorageRoots,
-  installNativeApk,
   isNativeAndroidEnv,
   isNativeFsAvailable,
   isNativeZipArchive,
@@ -231,6 +236,14 @@ export default function App() {
 
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [clipboard, setClipboard] = useState<ClipboardState | null>(null);
+  const [clipboardHistory, setClipboardHistory] = useState<ClipboardEntry[]>([]);
+  const [clipboardOpen, setClipboardOpen] = useState(false);
+  const [apkPrompt, setApkPrompt] = useState<ApkPromptTarget | null>(null);
+  const [pendingZipExtract, setPendingZipExtract] = useState<{
+    node: FileNode;
+    entryPaths: string[];
+    webZip: JSZip | null;
+  } | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
 
   // Modals & drawers
@@ -1256,13 +1269,207 @@ export default function App() {
     [nodes, nodesById, showToast, isNativeMode, loadNativeFolder]
   );
 
+  const pushToClipboard = useCallback(
+    (mode: 'copy' | 'cut', ids: string[]) => {
+      if (ids.length === 0) return;
+      setClipboard({ mode, nodeIds: ids });
+      const firstNode = nodesById[ids[0]];
+      const label =
+        ids.length === 1 && firstNode
+          ? firstNode.name
+          : firstNode
+            ? `${firstNode.name} + ${ids.length - 1} more`
+            : `${ids.length} items`;
+      const key = `${mode}:${[...ids].sort().join('|')}`;
+      setClipboardHistory((prev) => {
+        const filtered = prev.filter(
+          (e) => `${e.mode}:${[...e.nodeIds].sort().join('|')}` !== key
+        );
+        return [
+          {
+            id: createNodeId('clip'),
+            mode,
+            nodeIds: ids,
+            label,
+            count: ids.length,
+            createdAt: Date.now(),
+          },
+          ...filtered,
+        ].slice(0, 25);
+      });
+    },
+    [nodesById]
+  );
+
   const handlePaste = () => {
     if (!clipboard) return;
     if (clipboard.mode === 'cut') {
       moveNodesToFolder(clipboard.nodeIds, activeTargetFolderId);
+      setClipboardHistory((prev) =>
+        prev.filter(
+          (e) =>
+            !(
+              e.mode === 'cut' &&
+              e.nodeIds.length === clipboard.nodeIds.length &&
+              e.nodeIds.every((id) => clipboard.nodeIds.includes(id))
+            )
+        )
+      );
     } else {
       copyNodesToFolder(clipboard.nodeIds, activeTargetFolderId);
     }
+  };
+
+  const handlePasteClipboardEntry = (entry: ClipboardEntry) => {
+    if (entry.mode === 'cut') {
+      moveNodesToFolder(entry.nodeIds, activeTargetFolderId);
+      setClipboardHistory((prev) => prev.filter((e) => e.id !== entry.id));
+      if (clipboard?.mode === 'cut') setClipboard(null);
+    } else {
+      copyNodesToFolder(entry.nodeIds, activeTargetFolderId);
+    }
+    setClipboardOpen(false);
+  };
+
+  const handleExtractSelectedZipEntries = async (
+    zipNode: FileNode,
+    entryPaths: string[],
+    webZip: JSZip | null,
+    targetFolderId: string
+  ) => {
+    const destFolder = nodesById[targetFolderId];
+    if (!destFolder) return;
+
+    if (isNativeMode && zipNode.nativePath && destFolder.nativePath) {
+      const res = extractNativeZipEntriesToDir(
+        zipNode.nativePath,
+        entryPaths,
+        destFolder.nativePath
+      );
+      if (res.ok) {
+        loadNativeFolder(destFolder.nativePath, destFolder.volumeId);
+        navigateToFolder(destFolder.id, activePane);
+        showToast(
+          `Extracted ${res.count || entryPaths.length} item(s) to ${destFolder.name}`
+        );
+      } else {
+        showToast(res.error || 'Could not extract selected items');
+      }
+      return;
+    }
+
+    // Web / IndexedDB fallback via JSZip
+    let zip = webZip;
+    if (!zip && zipNode.hasBlob) {
+      const blob = await getBlob(zipNode.id);
+      if (blob) zip = await JSZip.loadAsync(blob);
+    }
+    if (!zip) {
+      showToast('Archive data unavailable for extraction');
+      return;
+    }
+
+    const folderCache = new Map<string, string>();
+    const newNodes: FileNode[] = [];
+    const now = Date.now();
+    const ensureFolderChain = (relDir: string): string => {
+      if (!relDir) return targetFolderId;
+      const existingId = folderCache.get(relDir);
+      if (existingId) return existingId;
+      const parts = relDir.split('/').filter(Boolean);
+      let parentId = targetFolderId;
+      let built = '';
+      for (const part of parts) {
+        built = built ? `${built}/${part}` : part;
+        const cached = folderCache.get(built);
+        if (cached) {
+          parentId = cached;
+          continue;
+        }
+        const siblingNames = new Set(
+          [...nodes, ...newNodes]
+            .filter((n) => !n.trashed && n.parentId === parentId)
+            .map((n) => n.name)
+        );
+        const dirName = resolveUniqueName(part, siblingNames, true);
+        const dirId = createNodeId('dir');
+        newNodes.push({
+          id: dirId,
+          name: dirName,
+          kind: 'folder',
+          parentId,
+          volumeId: destFolder.volumeId,
+          size: 0,
+          mimeType: 'inode/directory',
+          createdAt: now,
+          modifiedAt: now,
+        });
+        folderCache.set(built, dirId);
+        parentId = dirId;
+      }
+      return parentId;
+    };
+
+    const allZipFiles: Array<{ rel: string; outRel: string; obj: JSZip.JSZipObject }> = [];
+    zip.forEach((rawPath, obj) => {
+      if (obj.dir) return;
+      const clean = rawPath.replace(/\\/g, '/').replace(/^\/+/, '');
+      for (const t of entryPaths) {
+        if (t.endsWith('/')) {
+          if (clean.startsWith(t)) {
+            const prevSlash = t.slice(0, -1).lastIndexOf('/');
+            const outRel = prevSlash >= 0 ? clean.slice(prevSlash + 1) : clean;
+            allZipFiles.push({ rel: clean, outRel, obj });
+            break;
+          }
+        } else if (clean === t) {
+          const slash = clean.lastIndexOf('/');
+          const outRel = slash >= 0 ? clean.slice(slash + 1) : clean;
+          allZipFiles.push({ rel: clean, outRel, obj });
+          break;
+        }
+      }
+    });
+
+    if (allZipFiles.length === 0) {
+      showToast('No files matched selection');
+      return;
+    }
+
+    for (const item of allZipFiles) {
+      const slash = item.outRel.lastIndexOf('/');
+      const relDir = slash >= 0 ? item.outRel.slice(0, slash) : '';
+      const rawName = slash >= 0 ? item.outRel.slice(slash + 1) : item.outRel;
+      if (!rawName) continue;
+      const parentId = ensureFolderChain(relDir);
+      const siblingNames = new Set(
+        [...nodes, ...newNodes]
+          .filter((n) => !n.trashed && n.parentId === parentId)
+          .map((n) => n.name)
+      );
+      const finalName = resolveUniqueName(rawName, siblingNames, false);
+      const blob = await item.obj.async('blob');
+      const id = createNodeId('ext');
+      const mimeType = inferMimeType(finalName);
+      await putBlob(id, new Blob([blob], { type: mimeType }));
+      newNodes.push({
+        id,
+        name: finalName,
+        kind: 'file',
+        parentId,
+        volumeId: destFolder.volumeId,
+        size: blob.size,
+        mimeType,
+        category: detectCategory(finalName, mimeType),
+        createdAt: now,
+        modifiedAt: now,
+        hasBlob: true,
+      });
+    }
+
+    setNodes((prev) => [...prev, ...newNodes]);
+    navigateToFolder(destFolder.id, activePane);
+    showToast(`Extracted ${allZipFiles.length} file(s) to ${destFolder.name}`);
   };
 
   // Rename
@@ -1882,13 +2089,8 @@ export default function App() {
       return;
     }
     const ext = getExtension(node.name);
-    if (ext === 'apk' && node.nativePath) {
-      const res = installNativeApk(node.nativePath);
-      if (!res.ok) {
-        showToast(res.error || 'Could not launch APK installer');
-      } else if (res.needsPermission) {
-        showToast('Allow "Install unknown apps" for FS File Manager, then tap again');
-      }
+    if (ext === 'apk') {
+      setApkPrompt({ node });
       return;
     }
     // Dedicated rich readers for Office/PDF stay in PreviewModal
@@ -1951,6 +2153,14 @@ export default function App() {
       if (previewBackRef.current) return previewBackRef.current();
       setNativeImmersiveFullscreen(false);
       setPreviewState(null);
+      return true;
+    }
+    if (apkPrompt) {
+      setApkPrompt(null);
+      return true;
+    }
+    if (clipboardOpen) {
+      setClipboardOpen(false);
       return true;
     }
     if (folderAnalyzerOpen) {
@@ -2079,6 +2289,8 @@ export default function App() {
         pinnedFolders={pinnedFolders}
         onOpenPinnedFolder={handleOpenPinnedFolder}
         onUnpinFolder={handleUnpinFolder}
+        clipboardCount={clipboardHistory.length}
+        onOpenClipboard={() => setClipboardOpen(true)}
         onOpenLocalFolder={handleOpenLocalFolder}
         onOpenPermissions={() => setPermissionOpen(true)}
         permissionStatus={permissionStatus}
@@ -2191,6 +2403,21 @@ export default function App() {
                   >
                     <FolderPlus className="w-[18px] h-[18px]" />
                     <span className="hidden sm:inline text-[12.5px] font-medium">New</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setClipboardOpen(true)}
+                    title="Clipboard"
+                    aria-label="Open clipboard"
+                    className="relative p-2 rounded-full text-white/90 hover:bg-white/15 shrink-0"
+                  >
+                    <ClipboardList className="w-[18px] h-[18px]" />
+                    {clipboardHistory.length > 0 && (
+                      <span className="absolute top-1 right-1 min-w-[14px] h-[14px] px-0.5 rounded-full bg-amber-400 text-slate-900 text-[9.5px] font-bold flex items-center justify-center leading-none">
+                        {clipboardHistory.length}
+                      </span>
+                    )}
                   </button>
 
                   <button
@@ -2386,11 +2613,11 @@ export default function App() {
                 onOpenNode={(n, vf) => handleOpenNode(n, vf, 'primary')}
                 onToggleStar={handleToggleStar}
                 onCopy={(ids) => {
-                  setClipboard({ mode: 'copy', nodeIds: ids });
+                  pushToClipboard('copy', ids);
                   showToast(`Copied ${ids.length} item(s)`);
                 }}
                 onCut={(ids) => {
-                  setClipboard({ mode: 'cut', nodeIds: ids });
+                  pushToClipboard('cut', ids);
                   showToast(`Cut ${ids.length} item(s)`);
                 }}
                 onMoveTo={(ids) => setPickerModal({ open: true, mode: 'move', ids })}
@@ -2459,11 +2686,11 @@ export default function App() {
                   onOpenNode={(n, vf) => handleOpenNode(n, vf, 'secondary')}
                   onToggleStar={handleToggleStar}
                   onCopy={(ids) => {
-                    setClipboard({ mode: 'copy', nodeIds: ids });
+                    pushToClipboard('copy', ids);
                     showToast(`Copied ${ids.length} item(s)`);
                   }}
                   onCut={(ids) => {
-                    setClipboard({ mode: 'cut', nodeIds: ids });
+                    pushToClipboard('cut', ids);
                     showToast(`Cut ${ids.length} item(s)`);
                   }}
                   onMoveTo={(ids) => setPickerModal({ open: true, mode: 'move', ids })}
@@ -2567,7 +2794,7 @@ export default function App() {
                       <>
                         <button
                           onClick={() => {
-                            setClipboard({ mode: 'copy', nodeIds: Array.from(selectedIds) });
+                            pushToClipboard('copy', Array.from(selectedIds));
                             showToast(`Copied ${selectedIds.size} item(s)`);
                           }}
                           className="shrink-0 flex flex-col items-center justify-center gap-0.5 px-3 sm:px-4 py-1 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium"
@@ -2577,7 +2804,7 @@ export default function App() {
                         </button>
                         <button
                           onClick={() => {
-                            setClipboard({ mode: 'cut', nodeIds: Array.from(selectedIds) });
+                            pushToClipboard('cut', Array.from(selectedIds));
                             showToast(`Cut ${selectedIds.size} item(s)`);
                           }}
                           className="shrink-0 flex flex-col items-center justify-center gap-0.5 px-3 sm:px-4 py-1 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium"
@@ -2698,8 +2925,36 @@ export default function App() {
           setZipBrowserNode(null);
         }}
         onExtractAll={handleExtractZip}
+        onMoveOutEntries={(zNode, entryPaths, webZip) => {
+          setPendingZipExtract({ node: zNode, entryPaths, webZip });
+          setZipBrowserNode(null);
+        }}
+        onPromptApk={(target) => setApkPrompt(target)}
         onNotify={showToast}
         backRef={zipBackRef}
+      />
+
+      {/* APK Properties & Install Prompt Modal */}
+      <ApkInstallModal
+        target={apkPrompt}
+        onClose={() => setApkPrompt(null)}
+        onNotify={showToast}
+      />
+
+      {/* ES File Explorer Style Clipboard Drawer */}
+      <ClipboardDrawer
+        open={clipboardOpen}
+        entries={clipboardHistory}
+        targetFolderName={nodesById[activeTargetFolderId]?.name || 'Internal Storage'}
+        onClose={() => setClipboardOpen(false)}
+        onPasteEntry={handlePasteClipboardEntry}
+        onRemoveEntry={(entryId) =>
+          setClipboardHistory((prev) => prev.filter((e) => e.id !== entryId))
+        }
+        onClearAll={() => {
+          setClipboardHistory([]);
+          setClipboard(null);
+        }}
       />
 
       {/* Current Folder Storage Analyzer Modal */}
@@ -2729,15 +2984,32 @@ export default function App() {
         onRename={handleRenameNode}
       />
 
-      {/* Move / Copy Folder Tree Picker */}
+      {/* Move / Copy / Extract-from-ZIP Folder Tree Picker */}
       <FolderPickerModal
-        open={pickerModal.open}
-        mode={pickerModal.mode}
-        itemCount={pickerModal.ids.length}
+        open={pickerModal.open || Boolean(pendingZipExtract)}
+        mode={pendingZipExtract ? 'copy' : pickerModal.mode}
+        itemCount={pendingZipExtract ? pendingZipExtract.entryPaths.length : pickerModal.ids.length}
         allNodes={nodes}
-        excludedIds={pickerModal.mode === 'move' ? collectSubtreeIds(pickerModal.ids) : new Set()}
-        onClose={() => setPickerModal((prev) => ({ ...prev, open: false }))}
+        excludedIds={
+          !pendingZipExtract && pickerModal.mode === 'move'
+            ? collectSubtreeIds(pickerModal.ids)
+            : new Set()
+        }
+        onClose={() => {
+          setPickerModal((prev) => ({ ...prev, open: false }));
+          setPendingZipExtract(null);
+        }}
         onConfirm={(targetId) => {
+          if (pendingZipExtract) {
+            void handleExtractSelectedZipEntries(
+              pendingZipExtract.node,
+              pendingZipExtract.entryPaths,
+              pendingZipExtract.webZip,
+              targetId
+            );
+            setPendingZipExtract(null);
+            return;
+          }
           if (pickerModal.mode === 'move') moveNodesToFolder(pickerModal.ids, targetId);
           else copyNodesToFolder(pickerModal.ids, targetId);
         }}
@@ -2832,14 +3104,14 @@ export default function App() {
       {splashPhase !== 'done' && (
         <div
           aria-hidden="true"
-          className={`fixed inset-0 z-[100] bg-[#1D6FD8] flex flex-col items-center justify-center transition-opacity duration-300 ${
+          className={`fixed inset-0 z-[100] bg-white flex flex-col items-center justify-center transition-opacity duration-300 ${
             splashPhase === 'fading' ? 'opacity-0 pointer-events-none' : 'opacity-100'
           }`}
         >
           <img
             src="/assets/splash-screen.jpg"
             alt=""
-            className="w-full h-full object-cover"
+            className="w-full h-full object-contain"
           />
         </div>
       )}

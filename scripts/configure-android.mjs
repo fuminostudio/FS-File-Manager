@@ -169,7 +169,7 @@ if (fs.existsSync(resDir) && fs.existsSync(assetsSrcDir)) {
   fs.mkdirSync(valuesDir, { recursive: true });
   fs.writeFileSync(
     path.join(valuesDir, 'ic_launcher_background.xml'),
-    `<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#FFFFFF</color>\n    <color name="launch_screen_background">#1D6FD8</color>\n</resources>\n`,
+    `<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#FFFFFF</color>\n    <color name="launch_screen_background">#FFFFFF</color>\n</resources>\n`,
     'utf8'
   );
   const srcSplash = path.join(assetsSrcDir, 'drawable', 'splash.jpg');
@@ -227,9 +227,17 @@ if (fs.existsSync(stylesPath)) {
     } else {
       block = block.replace(/<\/style>/, `        ${bgItem}\n    </style>`);
     }
-    const statusItem = `<item name="android:statusBarColor">#1D6FD8</item>`;
-    if (!/<item name="android:statusBarColor">/.test(block)) {
+    const statusItem = `<item name="android:statusBarColor">#FFFFFF</item>`;
+    if (/<item name="android:statusBarColor">/.test(block)) {
+      block = block.replace(/<item name="android:statusBarColor">[^<]*<\/item>/, statusItem);
+    } else {
       block = block.replace(/<\/style>/, `        ${statusItem}\n    </style>`);
+    }
+    const lightItem = `<item name="android:windowLightStatusBar">true</item>`;
+    if (/<item name="android:windowLightStatusBar">/.test(block)) {
+      block = block.replace(/<item name="android:windowLightStatusBar">[^<]*<\/item>/, lightItem);
+    } else {
+      block = block.replace(/<\/style>/, `        ${lightItem}\n    </style>`);
     }
     styles = styles.replace(launchMatch[0], block);
   }
@@ -1624,6 +1632,144 @@ public class MainActivity extends BridgeActivity {
                 }
                 JSONObject res = new JSONObject();
                 res.put("path", target.getAbsolutePath());
+                return jsonOk(res);
+            } catch (Exception e) {
+                return jsonErr(e.getMessage());
+            }
+        }
+
+        private JSONObject readApkMetadata(File apkFile) throws Exception {
+            PackageManager pm = getPackageManager();
+            PackageInfo pi = pm.getPackageArchiveInfo(apkFile.getAbsolutePath(), PackageManager.GET_PERMISSIONS);
+            if (pi == null) return null;
+            if (pi.applicationInfo != null) {
+                pi.applicationInfo.sourceDir = apkFile.getAbsolutePath();
+                pi.applicationInfo.publicSourceDir = apkFile.getAbsolutePath();
+            }
+            String label = pi.packageName;
+            if (pi.applicationInfo != null) {
+                try {
+                    CharSequence cs = pm.getApplicationLabel(pi.applicationInfo);
+                    if (cs != null && cs.length() > 0) label = cs.toString();
+                } catch (Exception ignored) {}
+            }
+            JSONObject obj = new JSONObject();
+            obj.put("label", label);
+            obj.put("packageName", pi.packageName == null ? "" : pi.packageName);
+            obj.put("versionName", pi.versionName == null ? "1.0" : pi.versionName);
+            long vCode = Build.VERSION.SDK_INT >= 28 ? pi.getLongVersionCode() : pi.versionCode;
+            obj.put("versionCode", vCode);
+            if (pi.applicationInfo != null) {
+                if (Build.VERSION.SDK_INT >= 24) {
+                    obj.put("minSdk", "API " + pi.applicationInfo.minSdkVersion);
+                }
+                obj.put("targetSdk", "API " + pi.applicationInfo.targetSdkVersion);
+            }
+            obj.put("size", apkFile.length());
+            obj.put("modifiedAt", apkFile.lastModified());
+            JSONArray perms = new JSONArray();
+            if (pi.requestedPermissions != null) {
+                for (String p : pi.requestedPermissions) {
+                    if (p != null) perms.put(p);
+                }
+            }
+            obj.put("permissions", perms);
+            return obj;
+        }
+
+        @JavascriptInterface
+        public String getApkInfo(String filePath) {
+            try {
+                File f = new File(filePath);
+                if (!isAllowedPath(f) || !f.isFile()) return jsonErr("APK file not found");
+                JSONObject info = readApkMetadata(f);
+                if (info == null) return jsonErr("Could not parse APK package info");
+                JSONObject res = new JSONObject();
+                res.put("info", info);
+                return jsonOk(res);
+            } catch (Exception e) {
+                return jsonErr(e.getMessage());
+            }
+        }
+
+        @JavascriptInterface
+        public String getZipApkInfo(String zipPath, String entryName) {
+            try {
+                String extRaw = extractZipEntryToCache(zipPath, entryName);
+                JSONObject extObj = new JSONObject(extRaw);
+                if (!extObj.optBoolean("ok", false)) return extRaw;
+                File apk = new File(extObj.getString("path"));
+                JSONObject info = readApkMetadata(apk);
+                if (info == null) return jsonErr("Could not parse APK inside archive");
+                JSONObject res = new JSONObject();
+                res.put("info", info);
+                res.put("cachedPath", apk.getAbsolutePath());
+                return jsonOk(res);
+            } catch (Exception e) {
+                return jsonErr(e.getMessage());
+            }
+        }
+
+        @JavascriptInterface
+        public String extractZipEntriesToDir(String zipPath, String entryPathsJson, String destDirPath) {
+            try {
+                File zipFile = new File(zipPath);
+                File destDir = new File(destDirPath);
+                if (!isAllowedPath(zipFile) || !zipFile.isFile()) return jsonErr("Archive not found");
+                if (!isAllowedPath(destDir)) return jsonErr("Destination outside storage");
+                if (!destDir.exists() && !destDir.mkdirs()) return jsonErr("Could not create destination folder");
+                JSONArray requested = new JSONArray(entryPathsJson);
+                List<String> targets = new ArrayList<>();
+                for (int i = 0; i < requested.length(); i++) {
+                    String s = requested.optString(i, "").replace('\\\\', '/').replaceAll("^/+", "");
+                    if (!s.isEmpty()) targets.add(s);
+                }
+                if (targets.isEmpty()) return jsonErr("No entries selected");
+                String destCanonical = destDir.getCanonicalPath() + File.separator;
+                int extractedCount = 0;
+                try (ZipFile zip = new ZipFile(zipFile)) {
+                    Enumeration<? extends ZipEntry> entries = zip.entries();
+                    while (entries.hasMoreElements()) {
+                        ZipEntry entry = entries.nextElement();
+                        String eName = entry.getName().replace('\\\\', '/').replaceAll("^/+", "");
+                        String matchedBase = null;
+                        for (String t : targets) {
+                            if (t.endsWith("/")) {
+                                if (eName.startsWith(t)) {
+                                    int prevSlash = t.substring(0, t.length() - 1).lastIndexOf('/');
+                                    matchedBase = prevSlash >= 0 ? eName.substring(prevSlash + 1) : eName;
+                                    break;
+                                }
+                            } else if (eName.equals(t)) {
+                                int slash = eName.lastIndexOf('/');
+                                matchedBase = slash >= 0 ? eName.substring(slash + 1) : eName;
+                                break;
+                            }
+                        }
+                        if (matchedBase == null || matchedBase.isEmpty()) continue;
+                        File outFile = new File(destDir, matchedBase);
+                        String outCanonical = outFile.getCanonicalPath();
+                        if (!outCanonical.startsWith(destCanonical)) continue;
+                        if (entry.isDirectory()) {
+                            outFile.mkdirs();
+                            continue;
+                        }
+                        File parent = outFile.getParentFile();
+                        if (parent != null && !parent.exists()) parent.mkdirs();
+                        if (outFile.exists()) {
+                            outFile = resolveUniqueTarget(parent != null ? parent : destDir, outFile.getName(), false);
+                        }
+                        try (InputStream in = zip.getInputStream(entry);
+                             FileOutputStream out = new FileOutputStream(outFile)) {
+                            byte[] buf = new byte[32 * 1024];
+                            int n;
+                            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                        }
+                        extractedCount++;
+                    }
+                }
+                JSONObject res = new JSONObject();
+                res.put("count", extractedCount);
                 return jsonOk(res);
             } catch (Exception e) {
                 return jsonErr(e.getMessage());

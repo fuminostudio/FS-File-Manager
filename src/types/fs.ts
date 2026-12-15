@@ -88,6 +88,15 @@ export interface ClipboardState {
   nodeIds: string[];
 }
 
+export interface ClipboardEntry {
+  id: string;
+  mode: 'copy' | 'cut';
+  nodeIds: string[];
+  label: string;
+  count: number;
+  createdAt: number;
+}
+
 export interface FolderSortPref {
   sortKey: SortKey;
   sortDir: SortDir;

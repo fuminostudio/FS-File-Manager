@@ -2,6 +2,7 @@ import React from 'react';
 import {
   AppWindow,
   Archive,
+  ClipboardList,
   Clock,
   Download,
   Eye,
@@ -52,6 +53,8 @@ interface SidebarProps {
   pinnedFolders?: PinnedFolder[];
   onOpenPinnedFolder?: (pin: PinnedFolder) => void;
   onUnpinFolder?: (pinId: string) => void;
+  clipboardCount?: number;
+  onOpenClipboard?: () => void;
   onOpenLocalFolder: () => void;
   onOpenPermissions: () => void;
   permissionStatus: 'undecided' | 'granted' | 'denied';
@@ -72,6 +75,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   pinnedFolders = [],
   onOpenPinnedFolder,
   onUnpinFolder,
+  clipboardCount = 0,
+  onOpenClipboard,
   onOpenLocalFolder,
   onOpenPermissions,
   permissionStatus,
@@ -334,6 +339,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </span>
             {renderCount(counts.trash)}
           </button>
+          {onOpenClipboard && (
+            <button
+              onClick={() => {
+                onOpenClipboard();
+                onCloseMobile();
+              }}
+              className="w-full flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-lg text-[13.5px] font-medium transition-colors whitespace-nowrap shrink-0 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+            >
+              <span className="flex items-center gap-3 truncate">
+                <ClipboardList className="w-[18px] h-[18px] shrink-0 text-blue-600 dark:text-blue-400" />
+                <span>Clipboard</span>
+              </span>
+              {renderCount(clipboardCount)}
+            </button>
+          )}
           <button
             onClick={() => {
               onOpenPermissions();

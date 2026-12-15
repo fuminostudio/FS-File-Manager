@@ -3,10 +3,12 @@ import JSZip from 'jszip';
 import {
   ArrowLeft,
   ArrowUp,
+  Check,
   ChevronRight,
   Code2,
   Eye,
   FileArchive,
+  FolderInput,
   FolderOpen,
   LayoutGrid,
   List,
@@ -28,7 +30,6 @@ import {
 import {
   extractNativeZipEntryToCache,
   getNativeMediaUrl,
-  installNativeApkFromZip,
   listNativeZipEntries,
   openNativeFileExternally,
   readNativeFileBlob,
@@ -36,6 +37,7 @@ import {
   setNativeImmersiveFullscreen,
 } from '../utils/nativeFs';
 import { FileIcon } from './FileIcon';
+import { ApkPromptTarget } from './ApkInstallModal';
 
 interface ZipEntryNormalized {
   /** Normalized forward-slash path, no leading slash, no trailing slash for files, trailing slash for dirs */
@@ -68,6 +70,8 @@ interface ZipBrowserModalProps {
   node: FileNode | null;
   onClose: () => void;
   onExtractAll: (node: FileNode) => void;
+  onMoveOutEntries?: (node: FileNode, entryPaths: string[], webZip: JSZip | null) => void;
+  onPromptApk?: (target: ApkPromptTarget) => void;
   onNotify?: (msg: string) => void;
   backRef?: React.MutableRefObject<(() => boolean) | null>;
 }
@@ -86,6 +90,8 @@ export const ZipBrowserModal: React.FC<ZipBrowserModalProps> = ({
   node,
   onClose,
   onExtractAll,
+  onMoveOutEntries,
+  onPromptApk,
   onNotify,
   backRef,
 }) => {
@@ -99,6 +105,7 @@ export const ZipBrowserModal: React.FC<ZipBrowserModalProps> = ({
   const [preview, setPreview] = useState<InlinePreviewState | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [htmlFullscreen, setHtmlFullscreen] = useState(false);
+  const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
 
   const webZipRef = useRef<JSZip | null>(null);
   const objectUrlRef = useRef<string | null>(null);
@@ -117,6 +124,7 @@ export const ZipBrowserModal: React.FC<ZipBrowserModalProps> = ({
     setSearchQuery('');
     setPreview(null);
     setHtmlFullscreen(false);
+    setSelectedPaths(new Set());
     setError(null);
     setEntries([]);
     webZipRef.current = null;
@@ -357,6 +365,10 @@ export const ZipBrowserModal: React.FC<ZipBrowserModalProps> = ({
         setSearchQuery('');
         return true;
       }
+      if (selectedPaths.size > 0) {
+        setSelectedPaths(new Set());
+        return true;
+      }
       if (currentDir) {
         handleGoUp();
         return true;
@@ -367,7 +379,7 @@ export const ZipBrowserModal: React.FC<ZipBrowserModalProps> = ({
     return () => {
       backRef.current = null;
     };
-  }, [backRef, node, htmlFullscreen, preview, searchOpen, currentDir, onClose]);
+  }, [backRef, node, htmlFullscreen, preview, searchOpen, selectedPaths.size, currentDir, onClose]);
 
   const handleOpenRow = async (row: ZipRow) => {
     if (!node) return;
@@ -381,18 +393,17 @@ export const ZipBrowserModal: React.FC<ZipBrowserModalProps> = ({
     const mime = inferMimeType(row.name);
     const cat = detectCategory(row.name, mime);
 
-    // .APK inside ZIP -> prompt native Android installer immediately
+    // .APK inside ZIP -> show APK properties & Install / Cancel dialog first
     if (ext === 'apk') {
       if (!node.nativePath) {
         onNotify?.('APK installation is available in the Android app');
         return;
       }
-      onNotify?.('Extracting APK for install…');
-      const res = installNativeApkFromZip(node.nativePath, row.fullPath);
-      if (!res.ok) {
-        onNotify?.(res.error || 'Could not install APK');
-      } else if (res.needsPermission) {
-        onNotify?.('Allow "Install unknown apps" for FS File Manager, then tap again');
+      if (onPromptApk) {
+        onPromptApk({
+          node: makeRowFileNode(row),
+          zipSource: { zipPath: node.nativePath, entryName: row.fullPath },
+        });
       }
       return;
     }
@@ -547,7 +558,11 @@ export const ZipBrowserModal: React.FC<ZipBrowserModalProps> = ({
             </button>
             <div className="min-w-0">
               <h2 className="font-display text-[15px] font-semibold truncate leading-tight">
-                {preview ? preview.name : node.name}
+                {selectedPaths.size > 0 && !preview
+                  ? `${selectedPaths.size} selected`
+                  : preview
+                    ? preview.name
+                    : node.name}
               </h2>
               <p className="text-[11px] text-white/75 font-mono tabular-nums truncate">
                 {preview
@@ -702,6 +717,25 @@ export const ZipBrowserModal: React.FC<ZipBrowserModalProps> = ({
                 </button>
               </React.Fragment>
             ))}
+            {rows.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  const allSelected = rows.every((r) => selectedPaths.has(r.fullPath));
+                  setSelectedPaths((prev) => {
+                    const next = new Set(prev);
+                    for (const r of rows) {
+                      if (allSelected) next.delete(r.fullPath);
+                      else next.add(r.fullPath);
+                    }
+                    return next;
+                  });
+                }}
+                className="ml-auto text-[11.5px] font-medium text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap shrink-0 pl-2"
+              >
+                {rows.every((r) => selectedPaths.has(r.fullPath)) ? 'Clear' : 'Select All'}
+              </button>
+            )}
           </div>
         )}
       </header>
@@ -789,12 +823,28 @@ export const ZipBrowserModal: React.FC<ZipBrowserModalProps> = ({
           <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
             {rows.map((row) => {
               const isApk = !row.isDir && getExtension(row.name) === 'apk';
+              const isSelected = selectedPaths.has(row.fullPath);
+              const toggleRowSelect = (e: React.MouseEvent) => {
+                e.stopPropagation();
+                setSelectedPaths((prev) => {
+                  const next = new Set(prev);
+                  if (next.has(row.fullPath)) next.delete(row.fullPath);
+                  else next.add(row.fullPath);
+                  return next;
+                });
+              };
               return (
-                <button
+                <div
                   key={row.key}
-                  type="button"
-                  onClick={() => handleOpenRow(row)}
-                  className="w-full flex items-center gap-3.5 px-4 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors"
+                  onClick={(e) => {
+                    if (selectedPaths.size > 0) toggleRowSelect(e);
+                    else handleOpenRow(row);
+                  }}
+                  className={`w-full flex items-center gap-3 px-4 py-2.5 text-left transition-colors cursor-pointer ${
+                    isSelected
+                      ? 'bg-blue-50/80 dark:bg-blue-500/15'
+                      : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                  }`}
                 >
                   <FileIcon node={makeRowFileNode(row)} size="md" showThumbnail={false} />
                   <div className="flex-1 min-w-0">
@@ -815,39 +865,108 @@ export const ZipBrowserModal: React.FC<ZipBrowserModalProps> = ({
                           : formatBytes(row.size)}
                     </div>
                   </div>
-                  {isApk && (
-                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-600 text-white text-[11.5px] font-semibold shrink-0">
+                  {isApk && selectedPaths.size === 0 && (
+                    <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-emerald-600 text-white text-[11px] font-semibold shrink-0">
                       <Package className="w-3 h-3" />
                       Install
                     </span>
                   )}
-                </button>
+                  <button
+                    type="button"
+                    aria-label={`Select ${row.name}`}
+                    onClick={toggleRowSelect}
+                    className={`w-5 h-5 rounded-full border-2 flex items-center justify-center shrink-0 transition-colors ${
+                      isSelected
+                        ? 'bg-[#1D6FD8] border-[#1D6FD8] text-white'
+                        : 'border-slate-300 dark:border-slate-600 hover:border-blue-500'
+                    }`}
+                  >
+                    {isSelected && <Check className="w-3 h-3 stroke-[3]" />}
+                  </button>
+                </div>
               );
             })}
           </div>
         ) : (
           <div className="p-2.5 sm:p-4 grid grid-cols-4 sm:grid-cols-5 md:grid-cols-6 gap-2 sm:gap-3">
-            {rows.map((row) => (
-              <button
-                key={row.key}
-                type="button"
-                onClick={() => handleOpenRow(row)}
-                className="flex flex-col items-center text-center p-1.5 sm:p-2 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors"
-              >
-                <div className="w-full flex items-center justify-center mb-1">
-                  <FileIcon node={makeRowFileNode(row)} size="lg" showThumbnail={false} />
+            {rows.map((row) => {
+              const isSelected = selectedPaths.has(row.fullPath);
+              const toggleRowSelect = (e: React.MouseEvent) => {
+                e.stopPropagation();
+                setSelectedPaths((prev) => {
+                  const next = new Set(prev);
+                  if (next.has(row.fullPath)) next.delete(row.fullPath);
+                  else next.add(row.fullPath);
+                  return next;
+                });
+              };
+              return (
+                <div
+                  key={row.key}
+                  onClick={(e) => {
+                    if (selectedPaths.size > 0) toggleRowSelect(e);
+                    else handleOpenRow(row);
+                  }}
+                  className={`group relative flex flex-col items-center text-center p-1.5 sm:p-2 rounded-xl border transition-colors cursor-pointer ${
+                    isSelected
+                      ? 'border-blue-500 bg-blue-50/70 dark:bg-blue-500/15'
+                      : 'border-transparent hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                  }`}
+                >
+                  <div className="relative w-full flex items-center justify-center mb-1">
+                    <FileIcon node={makeRowFileNode(row)} size="lg" showThumbnail={false} />
+                    <button
+                      type="button"
+                      aria-label={`Select ${row.name}`}
+                      onClick={toggleRowSelect}
+                      className={`absolute top-0.5 right-0.5 w-4 h-4 sm:w-5 sm:h-5 rounded-full border-2 flex items-center justify-center transition-all ${
+                        isSelected
+                          ? 'bg-[#1D6FD8] border-[#1D6FD8] text-white opacity-100'
+                          : 'bg-white/90 dark:bg-slate-900/90 border-slate-300 dark:border-slate-600 opacity-0 group-hover:opacity-100'
+                      }`}
+                    >
+                      {isSelected && <Check className="w-2.5 h-2.5 sm:w-3 sm:h-3 stroke-[3]" />}
+                    </button>
+                  </div>
+                  <div className="text-[11px] sm:text-[12.5px] font-medium text-slate-900 dark:text-slate-100 truncate w-full leading-tight">
+                    {row.name}
+                  </div>
+                  <div className="text-[9.5px] sm:text-[11px] font-mono tabular-nums text-slate-400 truncate w-full">
+                    {row.isDir ? `${row.childCount} items` : formatBytes(row.size)}
+                  </div>
                 </div>
-                <div className="text-[11px] sm:text-[12.5px] font-medium text-slate-900 dark:text-slate-100 truncate w-full leading-tight">
-                  {row.name}
-                </div>
-                <div className="text-[9.5px] sm:text-[11px] font-mono tabular-nums text-slate-400 truncate w-full">
-                  {row.isDir ? `${row.childCount} items` : formatBytes(row.size)}
-                </div>
-              </button>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>
+
+      {/* Bottom selection bar for moving selected entries out of the archive */}
+      {!preview && selectedPaths.size > 0 && onMoveOutEntries && (
+        <footer className="min-h-[58px] pb-safe bg-white dark:bg-[#161B22] border-t border-slate-200 dark:border-slate-800 px-3 pt-1.5 pb-[calc(6px+var(--safe-bottom))] flex items-center justify-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              onMoveOutEntries(node, Array.from(selectedPaths), webZipRef.current);
+              setSelectedPaths(new Set());
+            }}
+            className="inline-flex items-center gap-2 px-5 py-2 rounded-xl bg-[#1D6FD8] hover:bg-blue-700 text-white text-[13px] font-semibold transition-colors"
+          >
+            <FolderInput className="w-4 h-4" />
+            <span>
+              Extract {selectedPaths.size} {selectedPaths.size === 1 ? 'item' : 'items'} out…
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setSelectedPaths(new Set())}
+            className="inline-flex items-center gap-1 px-3.5 py-2 rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 text-[13px] font-medium"
+          >
+            <X className="w-4 h-4" />
+            <span>Clear</span>
+          </button>
+        </footer>
+      )}
     </div>
   );
 };
