@@ -9,11 +9,134 @@ import {
   FileText,
   FileVideo,
   Package,
+  Play,
 } from 'lucide-react';
 import { FileNode } from '../types/fs';
 import { getBlob } from '../db/storage';
 import { detectCategory, getExtension } from '../utils/format';
-import { readNativeFileBlob } from '../utils/nativeFs';
+import { getNativeMediaUrl, getNativeVideoThumbUrl, readNativeFileBlob } from '../utils/nativeFs';
+
+const webVideoThumbCache = new Map<string, string>();
+const webVideoThumbPending = new Map<string, Promise<string | null>>();
+
+function captureWebVideoFrame(nodeId: string): Promise<string | null> {
+  const cached = webVideoThumbCache.get(nodeId);
+  if (cached) return Promise.resolve(cached);
+  const existing = webVideoThumbPending.get(nodeId);
+  if (existing) return existing;
+
+  const task = (async () => {
+    try {
+      const blob = await getBlob(nodeId);
+      if (!blob) return null;
+      const objUrl = URL.createObjectURL(blob);
+      const video = document.createElement('video');
+      video.muted = true;
+      video.playsInline = true;
+      video.preload = 'metadata';
+      video.src = objUrl;
+
+      const dataUrl = await new Promise<string | null>((resolve) => {
+        const timer = window.setTimeout(() => resolve(null), 5000);
+        const cleanup = () => {
+          window.clearTimeout(timer);
+          video.onloadedmetadata = null;
+          video.onseeked = null;
+          video.onerror = null;
+        };
+        video.onerror = () => {
+          cleanup();
+          resolve(null);
+        };
+        video.onloadedmetadata = () => {
+          try {
+            const seekTime = video.duration > 1 ? Math.min(1, video.duration * 0.15) : 0;
+            video.currentTime = seekTime;
+          } catch {
+            cleanup();
+            resolve(null);
+          }
+        };
+        video.onseeked = () => {
+          try {
+            const vw = video.videoWidth || 320;
+            const vh = video.videoHeight || 180;
+            const maxDim = 240;
+            const scale = Math.min(1, maxDim / Math.max(vw, vh));
+            const canvas = document.createElement('canvas');
+            canvas.width = Math.max(1, Math.round(vw * scale));
+            canvas.height = Math.max(1, Math.round(vh * scale));
+            const ctx = canvas.getContext('2d');
+            if (!ctx) {
+              cleanup();
+              resolve(null);
+              return;
+            }
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+            cleanup();
+            resolve(canvas.toDataURL('image/jpeg', 0.72));
+          } catch {
+            cleanup();
+            resolve(null);
+          }
+        };
+      });
+
+      video.removeAttribute('src');
+      video.load();
+      URL.revokeObjectURL(objUrl);
+
+      if (dataUrl) {
+        webVideoThumbCache.set(nodeId, dataUrl);
+      }
+      return dataUrl;
+    } catch {
+      return null;
+    } finally {
+      webVideoThumbPending.delete(nodeId);
+    }
+  })();
+
+  webVideoThumbPending.set(nodeId, task);
+  return task;
+}
+
+function useVideoThumbnail(node: FileNode | null): string | null {
+  const [thumbUrl, setThumbUrl] = useState<string | null>(() => {
+    if (!node) return null;
+    if (node.nativePath) return getNativeVideoThumbUrl(node.nativePath);
+    return webVideoThumbCache.get(node.id) || null;
+  });
+
+  useEffect(() => {
+    if (!node) {
+      setThumbUrl(null);
+      return;
+    }
+    if (node.nativePath) {
+      setThumbUrl(getNativeVideoThumbUrl(node.nativePath));
+      return;
+    }
+    const cached = webVideoThumbCache.get(node.id);
+    if (cached) {
+      setThumbUrl(cached);
+      return;
+    }
+    if (!node.hasBlob) {
+      setThumbUrl(null);
+      return;
+    }
+    let cancelled = false;
+    captureWebVideoFrame(node.id).then((url) => {
+      if (!cancelled && url) setThumbUrl(url);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [node?.id, node?.nativePath, node?.hasBlob]);
+
+  return thumbUrl;
+}
 
 /** Hook that resolves a display URL for image/media nodes (bundled previewUrl, IndexedDB blob, or real Android file). */
 export function useNodePreviewUrl(node: FileNode | null, maxNativeBytes = 4 * 1024 * 1024): string | null {
@@ -39,6 +162,11 @@ export function useNodePreviewUrl(node: FileNode | null, maxNativeBytes = 4 * 10
     let objectUrl: string | null = null;
 
     if (node.nativePath) {
+      const streamUrl = getNativeMediaUrl(node.nativePath);
+      if (streamUrl) {
+        setUrl(streamUrl);
+        return;
+      }
       if (node.size > maxNativeBytes) {
         setUrl(null);
         return;
@@ -106,7 +234,7 @@ interface FileIconProps {
 const SIZE_CLASSES = {
   sm: { box: 'w-8 h-8', icon: 'w-6 h-6', folder: 'w-8 h-8' },
   md: { box: 'w-10 h-10', icon: 'w-7 h-7', folder: 'w-10 h-10' },
-  lg: { box: 'w-full h-24', icon: 'w-12 h-12', folder: 'w-16 h-16' },
+  lg: { box: 'w-full h-14 sm:h-24', icon: 'w-10 h-10 sm:w-12 sm:h-12', folder: 'w-12 h-12 sm:w-16 sm:h-16' },
 };
 
 export const FileIcon: React.FC<FileIconProps> = ({
@@ -120,10 +248,13 @@ export const FileIcon: React.FC<FileIconProps> = ({
   const previewUrl = useNodePreviewUrl(
     showThumbnail && node.kind === 'file' && category === 'images' ? node : null
   );
+  const videoThumbUrl = useVideoThumbnail(
+    showThumbnail && node.kind === 'file' && category === 'videos' ? node : null
+  );
 
   useEffect(() => {
     setImgFailed(false);
-  }, [previewUrl]);
+  }, [previewUrl, videoThumbUrl]);
 
   const cls = SIZE_CLASSES[size];
 
@@ -139,16 +270,48 @@ export const FileIcon: React.FC<FileIconProps> = ({
   if (showThumbnail && category === 'images' && previewUrl && !imgFailed) {
     return (
       <div
-        className={`${cls.box} ${size === 'lg' ? 'h-28 rounded-lg' : 'rounded-md'} overflow-hidden shrink-0 bg-slate-100 dark:bg-slate-800`}
+        className={`${cls.box} ${size === 'lg' ? 'h-16 sm:h-24 rounded-lg' : 'rounded-md'} overflow-hidden shrink-0 bg-slate-100 dark:bg-slate-800`}
       >
         <img
           src={previewUrl}
           alt={node.name}
           referrerPolicy="no-referrer"
           loading="lazy"
+          decoding="async"
           onError={() => setImgFailed(true)}
           className="w-full h-full object-cover"
         />
+      </div>
+    );
+  }
+
+  if (showThumbnail && category === 'videos' && videoThumbUrl && !imgFailed) {
+    return (
+      <div
+        className={`relative ${cls.box} ${size === 'lg' ? 'h-16 sm:h-24 rounded-lg' : 'rounded-md'} overflow-hidden shrink-0 bg-slate-900`}
+      >
+        <img
+          src={videoThumbUrl}
+          alt={node.name}
+          loading="lazy"
+          decoding="async"
+          onError={() => setImgFailed(true)}
+          className="w-full h-full object-cover"
+        />
+        <span
+          aria-hidden="true"
+          className="absolute inset-0 flex items-center justify-center bg-black/20"
+        >
+          <span
+            className={`${
+              size === 'lg' ? 'w-7 h-7 sm:w-9 sm:h-9' : 'w-4 h-4'
+            } rounded-full bg-black/60 text-white flex items-center justify-center`}
+          >
+            <Play
+              className={`${size === 'lg' ? 'w-3.5 h-3.5 sm:w-4 sm:h-4 ml-0.5' : 'w-2.5 h-2.5 ml-px'} fill-white`}
+            />
+          </span>
+        </span>
       </div>
     );
   }
@@ -195,7 +358,7 @@ export const FileIcon: React.FC<FileIconProps> = ({
     >
       <Icon className={cls.icon} strokeWidth={1.75} />
       {size === 'lg' && ext && (
-        <span className="mt-1 text-[11px] font-mono font-medium uppercase tracking-wide text-slate-400 dark:text-slate-500">
+        <span className="mt-0.5 sm:mt-1 text-[9.5px] sm:text-[11px] font-mono font-medium uppercase tracking-wide text-slate-400 dark:text-slate-500">
           {ext.slice(0, 6)}
         </span>
       )}

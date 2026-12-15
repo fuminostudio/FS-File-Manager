@@ -1,24 +1,27 @@
 import React from 'react';
 import {
+  AppWindow,
   Archive,
+  AudioLines,
   ChevronRight,
   Clock,
+  Code2,
   Download,
+  Files,
   FileText,
   Film,
-  FolderOpen,
-  FolderPlus,
   Image as ImageIcon,
   Music,
   Package,
   PieChart,
+  ShieldCheck,
   Star,
   Trash2,
-  Upload,
 } from 'lucide-react';
 import { FileCategory, FileNode, NavSection, StorageVolumeInfo } from '../types/fs';
 import { buildNodePath, formatBytes, formatDateShort } from '../utils/format';
 import { FileIcon } from './FileIcon';
+import { ToolId } from './ToolsHub';
 
 interface HomeDashboardProps {
   nodes: FileNode[];
@@ -43,9 +46,7 @@ interface HomeDashboardProps {
   onOpenFolder: (folderId: string) => void;
   onPreviewFile: (node: FileNode) => void;
   onToggleStar: (nodeId: string) => void;
-  onTriggerUpload: () => void;
-  onTriggerNewFolder: () => void;
-  onOpenLocalFolder: () => void;
+  onOpenTool: (tool: ToolId) => void;
 }
 
 const RingGauge: React.FC<{
@@ -166,9 +167,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   onOpenFolder,
   onPreviewFile,
   onToggleStar,
-  onTriggerUpload,
-  onTriggerNewFolder,
-  onOpenLocalFolder,
+  onOpenTool,
 }) => {
   return (
     <div className="max-w-[1040px] mx-auto px-3 sm:px-5 py-4 space-y-4">
@@ -245,53 +244,95 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
         </div>
       </section>
 
-      {/* EX File Manager Tools Strip */}
+      {/* EX File Manager Tools & Apps Strip */}
       <section
-        aria-label="Tools"
+        aria-label="Tools and apps"
         className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-slate-800 rounded-xl p-4"
       >
         <div className="flex items-center justify-between mb-3 px-1">
           <h2 className="font-display text-[14px] font-semibold text-slate-900 dark:text-white">
-            Tools
+            Apps &amp; Tools
           </h2>
-        </div>
-        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
           <button
-            onClick={() => onNavigateSection('analyzer')}
-            className="flex flex-col items-center gap-1.5 py-3 px-2 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors text-slate-700 dark:text-slate-200"
+            type="button"
+            onClick={() => onNavigateSection('tools')}
+            className="text-[12.5px] font-medium text-blue-600 dark:text-blue-400 hover:underline"
           >
-            <PieChart className="w-5 h-5 text-blue-600 dark:text-blue-400" />
-            <span className="text-[12.5px] font-medium whitespace-nowrap">Analyze</span>
+            All tools
           </button>
+        </div>
+        <div className="grid grid-cols-4 gap-y-4 gap-x-2">
           <button
-            onClick={() => onNavigateSection('trash')}
-            className="flex flex-col items-center gap-1.5 py-3 px-2 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors text-slate-700 dark:text-slate-200"
+            onClick={() => onNavigateSection('apps')}
+            className="flex flex-col items-center gap-1.5 py-2.5 px-1 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors text-slate-700 dark:text-slate-200"
           >
-            <Trash2 className="w-5 h-5 text-red-500" />
-            <span className="text-[12.5px] font-medium whitespace-nowrap">
-              Recycle Bin ({categoryStats.trash.count})
+            <AppWindow className="w-5 h-5 text-emerald-500" />
+            <span className="text-[11.5px] sm:text-[12.5px] font-medium leading-tight text-center">
+              Apps
             </span>
           </button>
           <button
-            onClick={onOpenLocalFolder}
-            className="flex flex-col items-center gap-1.5 py-3 px-2 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors text-slate-700 dark:text-slate-200"
+            onClick={() => onOpenTool('image')}
+            className="flex flex-col items-center gap-1.5 py-2.5 px-1 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors text-slate-700 dark:text-slate-200"
           >
-            <FolderOpen className="w-5 h-5 text-amber-500" />
-            <span className="text-[12.5px] font-medium whitespace-nowrap">Import Folder</span>
+            <ImageIcon className="w-5 h-5 text-sky-500" />
+            <span className="text-[11.5px] sm:text-[12.5px] font-medium leading-tight text-center">
+              Image Conv
+            </span>
           </button>
           <button
-            onClick={onTriggerUpload}
-            className="flex flex-col items-center gap-1.5 py-3 px-2 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors text-slate-700 dark:text-slate-200"
+            onClick={() => onOpenTool('audio')}
+            className="flex flex-col items-center gap-1.5 py-2.5 px-1 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors text-slate-700 dark:text-slate-200"
           >
-            <Upload className="w-5 h-5 text-emerald-600 dark:text-emerald-400" />
-            <span className="text-[12.5px] font-medium whitespace-nowrap">Upload Files</span>
+            <AudioLines className="w-5 h-5 text-violet-500" />
+            <span className="text-[11.5px] sm:text-[12.5px] font-medium leading-tight text-center">
+              Audio Conv
+            </span>
           </button>
           <button
-            onClick={onTriggerNewFolder}
-            className="flex flex-col items-center gap-1.5 py-3 px-2 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors text-slate-700 dark:text-slate-200 col-span-2 sm:col-span-1"
+            onClick={() => onOpenTool('hash')}
+            className="flex flex-col items-center gap-1.5 py-2.5 px-1 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors text-slate-700 dark:text-slate-200"
           >
-            <FolderPlus className="w-5 h-5 text-indigo-500" />
-            <span className="text-[12.5px] font-medium whitespace-nowrap">New Folder</span>
+            <ShieldCheck className="w-5 h-5 text-teal-500" />
+            <span className="text-[11.5px] sm:text-[12.5px] font-medium leading-tight text-center">
+              Checksum
+            </span>
+          </button>
+          <button
+            onClick={() => onOpenTool('duplicates')}
+            className="flex flex-col items-center gap-1.5 py-2.5 px-1 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors text-slate-700 dark:text-slate-200"
+          >
+            <Files className="w-5 h-5 text-amber-500" />
+            <span className="text-[11.5px] sm:text-[12.5px] font-medium leading-tight text-center">
+              Duplicates
+            </span>
+          </button>
+          <button
+            onClick={() => onOpenTool('text')}
+            className="flex flex-col items-center gap-1.5 py-2.5 px-1 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors text-slate-700 dark:text-slate-200"
+          >
+            <Code2 className="w-5 h-5 text-indigo-500" />
+            <span className="text-[11.5px] sm:text-[12.5px] font-medium leading-tight text-center">
+              Text Tools
+            </span>
+          </button>
+          <button
+            onClick={() => onNavigateSection('analyzer')}
+            className="flex flex-col items-center gap-1.5 py-2.5 px-1 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors text-slate-700 dark:text-slate-200"
+          >
+            <PieChart className="w-5 h-5 text-blue-600 dark:text-blue-400" />
+            <span className="text-[11.5px] sm:text-[12.5px] font-medium leading-tight text-center">
+              Analyze
+            </span>
+          </button>
+          <button
+            onClick={() => onNavigateSection('trash')}
+            className="flex flex-col items-center gap-1.5 py-2.5 px-1 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors text-slate-700 dark:text-slate-200"
+          >
+            <Trash2 className="w-5 h-5 text-red-500" />
+            <span className="text-[11.5px] sm:text-[12.5px] font-medium leading-tight text-center">
+              Bin ({categoryStats.trash.count})
+            </span>
           </button>
         </div>
       </section>

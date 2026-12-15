@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
@@ -13,6 +13,7 @@ import {
   FolderOpen,
   Info,
   Package,
+  RefreshCw,
   RotateCw,
   Save,
   ShieldCheck,
@@ -37,6 +38,9 @@ import {
 import { inspectZipBlob, ZipEntryInfo } from '../utils/zipUtils';
 import { generateSampleManualPdfBlob } from '../utils/sampleContent';
 import {
+  installNativeApk,
+  installNativeApkFromZip,
+  listNativeZipEntries,
   openNativeFileExternally,
   readNativeFileBlob,
   readNativeTextFile,
@@ -57,6 +61,7 @@ interface PreviewModalProps {
   onDownload: (node: FileNode) => void;
   onExtractZip: (node: FileNode) => void;
   onOpenProperties: (node: FileNode) => void;
+  onNotify?: (msg: string) => void;
 }
 
 type ViewerMode = 'editor' | 'preview' | 'table' | 'hex' | 'details';
@@ -70,9 +75,13 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
   onDownload,
   onExtractZip,
   onOpenProperties,
+  onNotify,
 }) => {
   const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [isDragging, setIsDragging] = useState(false);
   const [rotation, setRotation] = useState(0);
+  const [htmlReloadKey, setHtmlReloadKey] = useState(0);
   const [textDraft, setTextDraft] = useState('');
   const [textDirty, setTextDirty] = useState(false);
   const [textLoading, setTextLoading] = useState(false);
@@ -81,6 +90,10 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
   const [zipLoading, setZipLoading] = useState(false);
   const [nativeError, setNativeError] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<ViewerMode>('editor');
+
+  const pinchRef = useRef<{ dist: number; startZoom: number } | null>(null);
+  const dragRef = useRef<{ x: number; y: number; startPanX: number; startPanY: number } | null>(null);
+  const lastTapRef = useRef<number>(0);
 
   const previewUrl = useNodePreviewUrl(node, 18 * 1024 * 1024);
 
@@ -106,7 +119,10 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
   // Initialize reader state when switching files
   useEffect(() => {
     setZoom(1);
+    setPan({ x: 0, y: 0 });
+    setIsDragging(false);
     setRotation(0);
+    setHtmlReloadKey(0);
     setTextDirty(false);
     setActiveBlob(null);
     setZipEntries(null);
@@ -117,7 +133,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
     const nodeExt = getEffectiveExtension(node.name);
     if (isSpreadsheetFile(node)) {
       setViewMode('table');
-    } else if (nodeExt === 'svg') {
+    } else if (nodeExt === 'svg' || nodeExt === 'html' || nodeExt === 'htm' || nodeExt === 'xhtml') {
       setViewMode('preview');
     } else if (category === 'apks') {
       setViewMode('details');
@@ -169,20 +185,33 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
       }
     }
 
-    // Inspect zip entries
+    // Inspect zip entries (prefer fast native ZipFile listing on Android so huge zips open instantly)
     if (getExtension(node.name) === 'zip') {
       if (node.nativePath) {
         setZipLoading(true);
-        const res = readNativeFileBlob(node.nativePath, 'application/zip');
-        if (res.ok && res.blob) {
-          inspectZipBlob(res.blob)
-            .then((entries) => setZipEntries(entries))
-            .catch(() => setZipEntries([]))
-            .finally(() => setZipLoading(false));
-        } else {
-          setZipEntries([]);
-          if (res.error) setNativeError(res.error);
+        const nativeRes = listNativeZipEntries(node.nativePath);
+        if (nativeRes.ok) {
+          setZipEntries(
+            nativeRes.entries.map((entry) => ({
+              name: entry.name,
+              size: entry.size,
+              isDir: entry.isDir,
+              date: new Date(),
+            }))
+          );
           setZipLoading(false);
+        } else {
+          const res = readNativeFileBlob(node.nativePath, 'application/zip');
+          if (res.ok && res.blob) {
+            inspectZipBlob(res.blob)
+              .then((entries) => setZipEntries(entries))
+              .catch(() => setZipEntries([]))
+              .finally(() => setZipLoading(false));
+          } else {
+            setZipEntries([]);
+            if (nativeRes.error || res.error) setNativeError(nativeRes.error || res.error || null);
+            setZipLoading(false);
+          }
         }
       } else if (node.hasBlob) {
         setZipLoading(true);
@@ -223,18 +252,15 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 backdrop-blur-[2px] p-2 sm:p-5"
-      onClick={onClose}
+      className="fixed inset-0 z-50 flex flex-col bg-white dark:bg-[#161B22]"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Preview ${node.name}`}
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label={`Preview ${node.name}`}
-        onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-6xl h-[92vh] max-h-[92vh] flex flex-col bg-white dark:bg-[#161B22] border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden"
-      >
-        {/* Top Modal Bar */}
-        <div className="h-14 px-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0">
+      <div className="w-full h-full flex flex-col overflow-hidden">
+        {/* Top Full-Screen Bar */}
+        <div className="pt-safe bg-white dark:bg-[#161B22] border-b border-slate-200 dark:border-slate-800 shrink-0">
+          <div className="h-14 px-3 sm:px-4 flex items-center justify-between gap-2">
           <div className="min-w-0">
             <h2 className="font-display text-[15px] font-semibold text-slate-900 dark:text-white truncate">
               {node.name}
@@ -328,20 +354,44 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
               </div>
             )}
 
+            {isHtml && viewMode === 'preview' && (
+              <button
+                onClick={() => setHtmlReloadKey((k) => k + 1)}
+                title="Reload HTML preview"
+                className="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <RefreshCw className="w-4 h-4" />
+              </button>
+            )}
+
             {isRasterImage && (
               <>
                 <button
-                  onClick={() => setZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))))}
+                  onClick={() =>
+                    setZoom((z) => {
+                      const next = Math.max(1, Number((z - 0.5).toFixed(2)));
+                      if (next <= 1) setPan({ x: 0, y: 0 });
+                      return next;
+                    })
+                  }
                   title="Zoom out"
                   className="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
                 >
                   <ZoomOut className="w-4 h-4" />
                 </button>
-                <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400 w-11 text-center">
-                  {Math.round(zoom * 100)}%
-                </span>
                 <button
-                  onClick={() => setZoom((z) => Math.min(3, Number((z + 0.25).toFixed(2))))}
+                  type="button"
+                  onClick={() => {
+                    setZoom(1);
+                    setPan({ x: 0, y: 0 });
+                  }}
+                  title="Reset zoom"
+                  className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400 w-11 text-center hover:text-slate-800 dark:hover:text-white"
+                >
+                  {Math.round(zoom * 100)}%
+                </button>
+                <button
+                  onClick={() => setZoom((z) => Math.min(5, Number((z + 0.5).toFixed(2))))}
                   title="Zoom in"
                   className="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
                 >
@@ -401,10 +451,11 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
               <X className="w-4 h-4" />
             </button>
           </div>
+          </div>
         </div>
 
         {/* Viewer Body */}
-        <div className="flex-1 min-h-0 overflow-auto explorer-scroll relative bg-slate-50 dark:bg-[#0E1117]">
+        <div className="flex-1 min-h-0 overflow-auto explorer-scroll relative bg-slate-50 dark:bg-[#0E1117] pb-safe">
           {nativeError && (
             <div className="m-4 p-4 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/25 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-sm text-amber-800 dark:text-amber-200">
               <span>{nativeError}</span>
@@ -450,19 +501,125 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
             />
           )}
 
-          {/* 4. Raster Image Viewer */}
+          {/* 4. Raster Image Viewer with Pinch, Double-Tap, Drag Pan & Wheel Zoom */}
           {isRasterImage && (
-            <div className="w-full h-full min-h-[420px] flex items-center justify-center p-6 relative overflow-auto">
+            <div
+              className={`w-full h-full min-h-[420px] flex items-center justify-center p-4 sm:p-6 relative overflow-hidden select-none touch-none ${
+                zoom > 1 ? (isDragging ? 'cursor-grabbing' : 'cursor-grab') : 'cursor-zoom-in'
+              }`}
+              onWheel={(e) => {
+                e.preventDefault();
+                const delta = e.deltaY < 0 ? 0.35 : -0.35;
+                setZoom((z) => {
+                  const next = Math.min(5, Math.max(1, Number((z + delta).toFixed(2))));
+                  if (next <= 1) setPan({ x: 0, y: 0 });
+                  return next;
+                });
+              }}
+              onDoubleClick={() => {
+                if (zoom > 1.05) {
+                  setZoom(1);
+                  setPan({ x: 0, y: 0 });
+                } else {
+                  setZoom(2.5);
+                }
+              }}
+              onTouchStart={(e) => {
+                if (e.touches.length === 2) {
+                  const dx = e.touches[0].clientX - e.touches[1].clientX;
+                  const dy = e.touches[0].clientY - e.touches[1].clientY;
+                  pinchRef.current = { dist: Math.hypot(dx, dy) || 1, startZoom: zoom };
+                  dragRef.current = null;
+                  setIsDragging(false);
+                } else if (e.touches.length === 1) {
+                  const now = Date.now();
+                  if (now - lastTapRef.current < 280) {
+                    lastTapRef.current = 0;
+                    if (zoom > 1.05) {
+                      setZoom(1);
+                      setPan({ x: 0, y: 0 });
+                    } else {
+                      setZoom(2.5);
+                    }
+                    return;
+                  }
+                  lastTapRef.current = now;
+                  if (zoom > 1) {
+                    dragRef.current = {
+                      x: e.touches[0].clientX,
+                      y: e.touches[0].clientY,
+                      startPanX: pan.x,
+                      startPanY: pan.y,
+                    };
+                    setIsDragging(true);
+                  }
+                }
+              }}
+              onTouchMove={(e) => {
+                if (e.touches.length === 2 && pinchRef.current) {
+                  const dx = e.touches[0].clientX - e.touches[1].clientX;
+                  const dy = e.touches[0].clientY - e.touches[1].clientY;
+                  const dist = Math.hypot(dx, dy);
+                  const next = Math.min(
+                    5,
+                    Math.max(1, pinchRef.current.startZoom * (dist / pinchRef.current.dist))
+                  );
+                  setZoom(next);
+                  if (next <= 1.02) setPan({ x: 0, y: 0 });
+                } else if (e.touches.length === 1 && dragRef.current && zoom > 1) {
+                  setPan({
+                    x: dragRef.current.startPanX + (e.touches[0].clientX - dragRef.current.x),
+                    y: dragRef.current.startPanY + (e.touches[0].clientY - dragRef.current.y),
+                  });
+                }
+              }}
+              onTouchEnd={(e) => {
+                if (e.touches.length < 2) pinchRef.current = null;
+                if (e.touches.length === 0) {
+                  dragRef.current = null;
+                  setIsDragging(false);
+                }
+              }}
+              onMouseDown={(e) => {
+                if (zoom <= 1 || e.button !== 0) return;
+                dragRef.current = {
+                  x: e.clientX,
+                  y: e.clientY,
+                  startPanX: pan.x,
+                  startPanY: pan.y,
+                };
+                setIsDragging(true);
+              }}
+              onMouseMove={(e) => {
+                if (!dragRef.current || zoom <= 1) return;
+                setPan({
+                  x: dragRef.current.startPanX + (e.clientX - dragRef.current.x),
+                  y: dragRef.current.startPanY + (e.clientY - dragRef.current.y),
+                });
+              }}
+              onMouseUp={() => {
+                dragRef.current = null;
+                setIsDragging(false);
+              }}
+              onMouseLeave={() => {
+                dragRef.current = null;
+                setIsDragging(false);
+              }}
+            >
               {previewUrl ? (
                 <img
                   src={previewUrl}
                   alt={node.name}
+                  draggable={false}
                   referrerPolicy="no-referrer"
                   style={{
-                    transform: `scale(${zoom}) rotate(${rotation}deg)`,
-                    transition: 'transform 160ms cubic-bezier(0.16, 1, 0.3, 1)',
+                    transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom}) rotate(${rotation}deg)`,
+                    transition:
+                      isDragging || pinchRef.current
+                        ? 'none'
+                        : 'transform 160ms cubic-bezier(0.16, 1, 0.3, 1)',
                   }}
-                  className="max-w-full max-h-[72vh] object-contain rounded-lg shadow-sm"
+                  className="max-w-full max-h-[78vh] object-contain rounded-lg shadow-sm pointer-events-none select-none"
                 />
               ) : (
                 <div className="text-sm text-slate-500 dark:text-slate-400">
@@ -470,7 +627,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
                 </div>
               )}
 
-              {hasPrev && (
+              {zoom <= 1 && hasPrev && (
                 <button
                   onClick={() => onSelectNode(galleryNodes[currentIdx - 1])}
                   aria-label="Previous file"
@@ -479,7 +636,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
                   <ChevronLeft className="w-5 h-5" />
                 </button>
               )}
-              {hasNext && (
+              {zoom <= 1 && hasNext && (
                 <button
                   onClick={() => onSelectNode(galleryNodes[currentIdx + 1])}
                   aria-label="Next file"
@@ -514,15 +671,22 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
             </div>
           )}
 
-          {/* 7. HTML Sandboxed Live Preview */}
+          {/* 7. HTML Sandboxed Interactive Live Preview (no allow-same-origin keeps parent bridge isolated) */}
           {isHtml && viewMode === 'preview' && (
-            <div className="w-full h-full min-h-[460px] p-4 bg-slate-100 dark:bg-[#0E1117]">
-              <iframe
-                title={`Preview ${node.name}`}
-                sandbox=""
-                srcDoc={textDraft}
-                className="w-full h-full min-h-[460px] rounded-xl border border-slate-200 dark:border-slate-800 bg-white"
-              />
+            <div className="w-full h-full min-h-[460px] flex flex-col bg-white dark:bg-[#0E1117]">
+              {textLoading ? (
+                <div className="flex-1 flex items-center justify-center text-sm text-slate-500 dark:text-slate-400">
+                  Loading HTML file…
+                </div>
+              ) : (
+                <iframe
+                  key={`${node.id}-${htmlReloadKey}`}
+                  title={`Preview ${node.name}`}
+                  sandbox="allow-scripts allow-forms allow-modals allow-downloads allow-pointer-lock"
+                  srcDoc={textDraft}
+                  className="w-full flex-1 min-h-[460px] border-0 bg-white"
+                />
+              )}
             </div>
           )}
 
@@ -574,29 +738,43 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
 
           {/* 10. Video Player */}
           {category === 'videos' && !editable && (
-            <div className="min-h-[420px] flex flex-col items-center justify-center p-6">
+            <div className="w-full h-full min-h-[420px] flex flex-col items-center justify-center bg-black p-2 sm:p-6">
               {previewUrl ? (
                 <video
+                  key={previewUrl}
                   controls
+                  autoPlay
+                  playsInline
+                  preload="metadata"
                   src={previewUrl}
-                  className="max-w-full max-h-[70vh] rounded-xl bg-black shadow-lg"
+                  className="max-w-full max-h-full rounded-lg bg-black"
                 />
               ) : (
-                <div className="text-center p-8">
-                  <div className="w-16 h-16 rounded-2xl bg-rose-100 dark:bg-rose-500/15 text-rose-600 dark:text-rose-400 flex items-center justify-center mx-auto mb-4">
+                <div className="text-center p-8 text-white">
+                  <div className="w-16 h-16 rounded-2xl bg-rose-500/20 text-rose-400 flex items-center justify-center mx-auto mb-4">
                     <span className="font-mono text-sm font-semibold uppercase">{rawExt || 'VIDEO'}</span>
                   </div>
-                  <h3 className="font-display text-lg font-semibold text-slate-900 dark:text-white">
+                  <h3 className="font-display text-lg font-semibold">
                     {node.name}
                   </h3>
-                  <p className="mt-1 text-sm text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                  <p className="mt-1 text-sm text-slate-400 font-mono tabular-nums">
                     {formatBytes(node.size)}
                     {node.dimensions ? ` · ${node.dimensions}` : ''}
                     {node.durationLabel ? ` · ${node.durationLabel}` : ''}
                   </p>
-                  <p className="mt-4 text-xs text-slate-500 dark:text-slate-400 max-w-sm mx-auto">
-                    Sample video entry. Upload any MP4, WebM, or MOV video to stream it directly.
-                  </p>
+                  {node.nativePath ? (
+                    <button
+                      onClick={() => openNativeFileExternally(node.nativePath!, node.mimeType)}
+                      className="mt-5 inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium bg-[#1D6FD8] text-white hover:bg-blue-700"
+                    >
+                      <ExternalLink className="w-4 h-4" />
+                      <span>Play in Android Video Player</span>
+                    </button>
+                  ) : (
+                    <p className="mt-4 text-xs text-slate-400 max-w-sm mx-auto">
+                      Sample video entry. Upload any MP4, WebM, or MOV video to stream it directly.
+                    </p>
+                  )}
                 </div>
               )}
             </div>
@@ -641,28 +819,72 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
                     </div>
                   ) : zipEntries && zipEntries.length > 0 ? (
                     <div className="divide-y divide-slate-100 dark:divide-slate-800/70">
-                      {zipEntries.map((entry) => (
-                        <div
-                          key={entry.name}
-                          className="flex items-center justify-between gap-3 px-4 py-2.5 text-[13px]"
-                        >
-                          <div className="flex items-center gap-2.5 min-w-0">
-                            {entry.isDir ? (
-                              <Folder className="w-4 h-4 text-amber-500 shrink-0" />
-                            ) : (
-                              <FileArchive className="w-4 h-4 text-slate-400 shrink-0" />
-                            )}
-                            <span className="font-mono text-slate-800 dark:text-slate-200 truncate">
-                              {entry.name}
-                            </span>
+                      {zipEntries.map((entry) => {
+                        const isApkEntry = !entry.isDir && entry.name.toLowerCase().endsWith('.apk');
+                        const handleInstallZippedApk = () => {
+                          if (!node.nativePath) {
+                            onNotify?.('APK installation is available in the Android app');
+                            return;
+                          }
+                          onNotify?.('Extracting APK for install…');
+                          const res = installNativeApkFromZip(node.nativePath, entry.name);
+                          if (!res.ok) {
+                            onNotify?.(res.error || 'Could not install APK');
+                          } else if (res.needsPermission) {
+                            onNotify?.('Allow "Install unknown apps" for FS File Manager, then tap again');
+                          }
+                        };
+
+                        return (
+                          <div
+                            key={entry.name}
+                            onClick={isApkEntry ? handleInstallZippedApk : undefined}
+                            className={`flex items-center justify-between gap-3 px-4 py-2.5 text-[13px] ${
+                              isApkEntry
+                                ? 'cursor-pointer hover:bg-emerald-50/70 dark:hover:bg-emerald-500/10'
+                                : ''
+                            }`}
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              {entry.isDir ? (
+                                <Folder className="w-4 h-4 text-amber-500 shrink-0" />
+                              ) : isApkEntry ? (
+                                <Package className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                              ) : (
+                                <FileArchive className="w-4 h-4 text-slate-400 shrink-0" />
+                              )}
+                              <span
+                                className={`font-mono truncate ${
+                                  isApkEntry
+                                    ? 'text-emerald-700 dark:text-emerald-300 font-medium'
+                                    : 'text-slate-800 dark:text-slate-200'
+                                }`}
+                              >
+                                {entry.name}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              {!entry.isDir && (
+                                <span className="font-mono tabular-nums text-[12px] text-slate-400">
+                                  {formatBytes(entry.size)}
+                                </span>
+                              )}
+                              {isApkEntry && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleInstallZippedApk();
+                                  }}
+                                  className="px-2.5 py-1 rounded-md text-[11.5px] font-semibold bg-emerald-600 text-white hover:bg-emerald-700"
+                                >
+                                  Install
+                                </button>
+                              )}
+                            </div>
                           </div>
-                          {!entry.isDir && (
-                            <span className="font-mono tabular-nums text-[12px] text-slate-400 shrink-0">
-                              {formatBytes(entry.size)}
-                            </span>
-                          )}
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   ) : (
                     <div className="p-6 text-sm text-slate-500 dark:text-slate-400">
@@ -689,7 +911,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
                     <div className="w-14 h-14 rounded-2xl bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
                       <Package className="w-7 h-7" />
                     </div>
-                    <div className="min-w-0">
+                    <div className="min-w-0 flex-1">
                       <h3 className="font-display text-lg font-semibold text-slate-900 dark:text-white truncate">
                         {node.name}
                       </h3>
@@ -698,6 +920,24 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
                       </p>
                     </div>
                   </div>
+
+                  {node.nativePath && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const res = installNativeApk(node.nativePath!);
+                        if (!res.ok) {
+                          onNotify?.(res.error || 'Could not launch APK installer');
+                        } else if (res.needsPermission) {
+                          onNotify?.('Allow "Install unknown apps" for FS File Manager, then tap Install again');
+                        }
+                      }}
+                      className="w-full py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors"
+                    >
+                      <Package className="w-4 h-4" />
+                      <span>Install APK</span>
+                    </button>
+                  )}
 
                   {node.apkMeta && (
                     <>

@@ -438,10 +438,16 @@ export const PropertiesDrawer: React.FC<PropertiesDrawerProps> = ({
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-slate-950/35" onClick={onClose}>
-      <aside
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 backdrop-blur-[1px] p-4"
+      onClick={onClose}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="File properties"
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-sm h-full bg-white dark:bg-[#161B22] border-l border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col"
+        className="w-full max-w-md max-h-[85vh] bg-white dark:bg-[#161B22] border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl flex flex-col overflow-hidden"
       >
         <div className="h-14 px-5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between shrink-0">
           <h2 className="font-display text-[15px] font-semibold text-slate-900 dark:text-white">
@@ -449,6 +455,7 @@ export const PropertiesDrawer: React.FC<PropertiesDrawerProps> = ({
           </h2>
           <button
             onClick={onClose}
+            aria-label="Close properties"
             className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
           >
             <X className="w-4 h-4" />
@@ -536,7 +543,17 @@ export const PropertiesDrawer: React.FC<PropertiesDrawerProps> = ({
             </div>
           )}
         </div>
-      </aside>
+
+        <div className="px-5 py-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#0E1117]/40 flex justify-end shrink-0">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-4 py-1.5 rounded-lg text-[13px] font-medium bg-[#1D6FD8] text-white hover:bg-blue-700"
+          >
+            Close
+          </button>
+        </div>
+      </div>
     </div>
   );
 };
@@ -547,6 +564,10 @@ interface ConfirmModalProps {
   title: string;
   description: string;
   confirmLabel: string;
+  showRecycleCheckbox?: boolean;
+  recycleChecked?: boolean;
+  recycleLabel?: string;
+  onRecycleCheckedChange?: (checked: boolean) => void;
   onClose: () => void;
   onConfirm: () => void;
 }
@@ -556,6 +577,10 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
   title,
   description,
   confirmLabel,
+  showRecycleCheckbox = false,
+  recycleChecked = true,
+  recycleLabel = 'Move to Recycle Bin (keep for 30 days)',
+  onRecycleCheckedChange,
   onClose,
   onConfirm,
 }) => {
@@ -575,6 +600,19 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
         <p className="text-[13.5px] text-slate-600 dark:text-slate-400 leading-relaxed">
           {description}
         </p>
+        {showRecycleCheckbox && (
+          <label className="flex items-start gap-2.5 p-3 rounded-xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={recycleChecked}
+              onChange={(e) => onRecycleCheckedChange?.(e.target.checked)}
+              className="mt-0.5 w-4 h-4 accent-[#1D6FD8] rounded cursor-pointer"
+            />
+            <span className="text-[13px] font-medium text-slate-800 dark:text-slate-200 leading-snug">
+              {recycleLabel}
+            </span>
+          </label>
+        )}
         <div className="flex items-center justify-end gap-2 pt-2">
           <button
             onClick={onClose}
@@ -587,9 +625,13 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
               onConfirm();
               onClose();
             }}
-            className="px-4 py-2 rounded-lg text-[13px] font-medium bg-red-600 text-white hover:bg-red-700"
+            className={`px-4 py-2 rounded-lg text-[13px] font-medium text-white ${
+              showRecycleCheckbox && recycleChecked
+                ? 'bg-[#1D6FD8] hover:bg-blue-700'
+                : 'bg-red-600 hover:bg-red-700'
+            }`}
           >
-            {confirmLabel}
+            {showRecycleCheckbox && recycleChecked ? 'Move to Bin' : confirmLabel}
           </button>
         </div>
       </div>

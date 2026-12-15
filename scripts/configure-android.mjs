@@ -81,6 +81,8 @@ if (fs.existsSync(manifestPath)) {
     `<uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />`,
     `<uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />`,
     `<uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" tools:ignore="ScopedStorage" />`,
+    `<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />`,
+    `<uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" tools:ignore="QueryAllPackagesCondition" />`,
   ];
 
   const missing = permissionsToAdd.filter((line) => {
@@ -92,6 +94,14 @@ if (fs.existsSync(manifestPath)) {
     manifest = manifest.replace(
       /<application/,
       `${missing.map((l) => `    ${l}`).join('\n')}\n\n    <application`
+    );
+  }
+
+  // Allow cleartext strictly to loopback (127.0.0.1 / localhost) for local HTTP 206 video streaming
+  if (!manifest.includes('android:networkSecurityConfig=')) {
+    manifest = manifest.replace(
+      /<application(\s)/,
+      `<application\n        android:networkSecurityConfig="@xml/network_security_config"$1`
     );
   }
 
@@ -111,10 +121,10 @@ if (fs.existsSync(manifestPath)) {
   }
 
   fs.writeFileSync(manifestPath, manifest, 'utf8');
-  console.log('Updated AndroidManifest.xml with storage permissions and FileProvider');
+  console.log('Updated AndroidManifest.xml with storage permissions, APK install, loopback config, and FileProvider');
 }
 
-// 3b. Write res/xml/file_paths.xml for FileProvider
+// 3b. Write res/xml/file_paths.xml and res/xml/network_security_config.xml
 const xmlDir = path.join(root, 'android', 'app', 'src', 'main', 'res', 'xml');
 if (fs.existsSync(path.join(root, 'android', 'app', 'src', 'main', 'res'))) {
   fs.mkdirSync(xmlDir, { recursive: true });
@@ -128,9 +138,59 @@ if (fs.existsSync(path.join(root, 'android', 'app', 'src', 'main', 'res'))) {
 </paths>
 `;
   fs.writeFileSync(path.join(xmlDir, 'file_paths.xml'), filePathsXml, 'utf8');
+
+  const networkSecurityXml = `<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+</network-security-config>
+`;
+  fs.writeFileSync(path.join(xmlDir, 'network_security_config.xml'), networkSecurityXml, 'utf8');
 }
 
-// 4. Configure blue status bar & fitsSystemWindows in styles.xml so content sits below the status bar
+// 3c. Copy pre-generated folder app icons & splash screen into Android res/
+const resDir = path.join(root, 'android', 'app', 'src', 'main', 'res');
+const assetsSrcDir = path.join(root, 'android-assets');
+if (fs.existsSync(resDir) && fs.existsSync(assetsSrcDir)) {
+  const densities = ['mipmap-mdpi', 'mipmap-hdpi', 'mipmap-xhdpi', 'mipmap-xxhdpi', 'mipmap-xxxhdpi'];
+  for (const density of densities) {
+    const srcDensity = path.join(assetsSrcDir, density);
+    const dstDensity = path.join(resDir, density);
+    if (fs.existsSync(srcDensity)) {
+      fs.mkdirSync(dstDensity, { recursive: true });
+      for (const file of fs.readdirSync(srcDensity)) {
+        fs.copyFileSync(path.join(srcDensity, file), path.join(dstDensity, file));
+      }
+    }
+  }
+  const valuesDir = path.join(resDir, 'values');
+  fs.mkdirSync(valuesDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(valuesDir, 'ic_launcher_background.xml'),
+    `<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#1D6FD8</color>\n</resources>\n`,
+    'utf8'
+  );
+  const srcSplash = path.join(assetsSrcDir, 'drawable', 'splash.jpg');
+  if (fs.existsSync(srcSplash)) {
+    const dstNodpi = path.join(resDir, 'drawable-nodpi');
+    fs.mkdirSync(dstNodpi, { recursive: true });
+    fs.copyFileSync(srcSplash, path.join(dstNodpi, 'splash_screen.jpg'));
+    const dstDrawable = path.join(resDir, 'drawable');
+    fs.mkdirSync(dstDrawable, { recursive: true });
+    fs.writeFileSync(
+      path.join(dstDrawable, 'launch_screen.xml'),
+      `<?xml version="1.0" encoding="utf-8"?>\n<layer-list xmlns:android="http://schemas.android.com/apk/res/android">\n    <item android:drawable="@color/ic_launcher_background" />\n    <item>\n        <bitmap android:gravity="fill" android:src="@drawable/splash_screen" />\n    </item>\n</layer-list>\n`,
+      'utf8'
+    );
+    // Also replace legacy drawable/splash.png references cleanly if Capacitor generates them
+    fs.copyFileSync(srcSplash, path.join(dstDrawable, 'splash_screen.jpg'));
+  }
+  console.log('Copied FS File Manager app icons & splash screen into Android res/');
+}
+
+// 4. Configure blue status bar, fitsSystemWindows, and splash background in styles.xml
 const stylesPath = path.join(root, 'android', 'app', 'src', 'main', 'res', 'values', 'styles.xml');
 if (fs.existsSync(stylesPath)) {
   let styles = fs.readFileSync(stylesPath, 'utf8');
@@ -155,9 +215,27 @@ if (fs.existsSync(stylesPath)) {
       }
     }
     styles = styles.replace(themeMatch[0], block);
-    fs.writeFileSync(stylesPath, styles, 'utf8');
-    console.log('Updated styles.xml with blue status bar and fitsSystemWindows');
   }
+
+  // Point launch splash theme to our generated launch_screen drawable
+  const launchMatch = styles.match(/<style name="AppTheme\.NoActionBarLaunch"[\s\S]*?<\/style>/);
+  if (launchMatch) {
+    let block = launchMatch[0];
+    const bgItem = `<item name="android:background">@drawable/launch_screen</item>`;
+    if (/<item name="android:background">[^<]*<\/item>/.test(block)) {
+      block = block.replace(/<item name="android:background">[^<]*<\/item>/, bgItem);
+    } else {
+      block = block.replace(/<\/style>/, `        ${bgItem}\n    </style>`);
+    }
+    const statusItem = `<item name="android:statusBarColor">#1D6FD8</item>`;
+    if (!/<item name="android:statusBarColor">/.test(block)) {
+      block = block.replace(/<\/style>/, `        ${statusItem}\n    </style>`);
+    }
+    styles = styles.replace(launchMatch[0], block);
+  }
+
+  fs.writeFileSync(stylesPath, styles, 'utf8');
+  console.log('Updated styles.xml with blue status bar, fitsSystemWindows, and launch splash');
 }
 
 // 5. Write MainActivity.java with FSNativeBridge (permissions + real filesystem + native Back button)
@@ -171,8 +249,15 @@ if (fs.existsSync(javaBaseDir)) {
 
 import android.Manifest;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.drawable.BitmapDrawable;
+import android.graphics.drawable.Drawable;
+import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -188,25 +273,45 @@ import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
 import androidx.core.view.WindowInsetsControllerCompat;
 import com.getcapacitor.BridgeActivity;
+import java.io.BufferedOutputStream;
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.io.RandomAccessFile;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Enumeration;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 public class MainActivity extends BridgeActivity {
     private static final int REQ_STORAGE_PERMISSIONS = 1001;
+    private static final long RECYCLE_RETENTION_MS = 30L * 24L * 60L * 60L * 1000L;
     private OnBackPressedCallback backCallback;
+    private FSLocalMediaServer mediaServer;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -219,8 +324,16 @@ public class MainActivity extends BridgeActivity {
             controller.setAppearanceLightStatusBars(false);
         }
 
+        try {
+            mediaServer = new FSLocalMediaServer();
+            mediaServer.start();
+        } catch (IOException ignored) {
+            mediaServer = null;
+        }
+
         if (this.bridge != null && this.bridge.getWebView() != null) {
             WebView webView = this.bridge.getWebView();
+            webView.getSettings().setMediaPlaybackRequiresUserGesture(false);
             webView.addJavascriptInterface(new FSNativeBridge(), "FSNativeBridge");
         }
 
@@ -248,6 +361,465 @@ public class MainActivity extends BridgeActivity {
             }
         };
         getOnBackPressedDispatcher().addCallback(this, backCallback);
+    }
+
+    @Override
+    public void onDestroy() {
+        if (mediaServer != null) {
+            mediaServer.stop();
+            mediaServer = null;
+        }
+        super.onDestroy();
+    }
+
+    private String guessMimeType(String name) {
+        String ext = detectExt(name);
+        switch (ext) {
+            case "mp4": case "m4v": return "video/mp4";
+            case "webm": return "video/webm";
+            case "mkv": return "video/x-matroska";
+            case "mov": return "video/quicktime";
+            case "avi": return "video/x-msvideo";
+            case "3gp": return "video/3gpp";
+            case "mp3": return "audio/mpeg";
+            case "wav": return "audio/wav";
+            case "flac": return "audio/flac";
+            case "m4a": case "aac": return "audio/mp4";
+            case "ogg": case "opus": return "audio/ogg";
+            case "jpg": case "jpeg": return "image/jpeg";
+            case "png": return "image/png";
+            case "gif": return "image/gif";
+            case "webp": return "image/webp";
+            case "bmp": return "image/bmp";
+            case "svg": return "image/svg+xml";
+            case "avif": return "image/avif";
+            case "pdf": return "application/pdf";
+            case "apk": return "application/vnd.android.package-archive";
+            default: return "application/octet-stream";
+        }
+    }
+
+    private long computeSizeRecursive(File f) {
+        if (f == null || !f.exists()) return 0L;
+        if (!f.isDirectory()) return f.length();
+        long sum = 0L;
+        File[] children = f.listFiles();
+        if (children != null) {
+            for (File c : children) sum += computeSizeRecursive(c);
+        }
+        return sum;
+    }
+
+    private File getRecycleDir() {
+        File dir = new File(Environment.getExternalStorageDirectory(), ".FSRecycleBin");
+        if (!dir.exists()) dir.mkdirs();
+        return dir;
+    }
+
+    private File getRecycleMetaFile() {
+        return new File(getRecycleDir(), "metadata.json");
+    }
+
+    private synchronized JSONArray readRecycleMeta() {
+        File meta = getRecycleMetaFile();
+        if (!meta.exists()) return new JSONArray();
+        try (FileInputStream in = new FileInputStream(meta);
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            String raw = out.toString(StandardCharsets.UTF_8.name()).trim();
+            if (raw.isEmpty()) return new JSONArray();
+            return new JSONArray(raw);
+        } catch (Exception ignored) {
+            return new JSONArray();
+        }
+    }
+
+    private synchronized void writeRecycleMeta(JSONArray arr) {
+        try (FileOutputStream out = new FileOutputStream(getRecycleMetaFile(), false)) {
+            out.write(arr.toString().getBytes(StandardCharsets.UTF_8));
+        } catch (Exception ignored) {}
+    }
+
+    private synchronized int purgeExpiredRecycleInternal() {
+        JSONArray current = readRecycleMeta();
+        JSONArray kept = new JSONArray();
+        long now = System.currentTimeMillis();
+        int purged = 0;
+        File binDir = getRecycleDir();
+        for (int i = 0; i < current.length(); i++) {
+            JSONObject obj = current.optJSONObject(i);
+            if (obj == null) continue;
+            long trashedAt = obj.optLong("trashedAt", now);
+            String storedName = obj.optString("storedName", "");
+            File stored = new File(binDir, storedName);
+            if (now - trashedAt > RECYCLE_RETENTION_MS || storedName.isEmpty() || !stored.exists()) {
+                if (!storedName.isEmpty() && stored.exists()) deleteRecursive(stored);
+                purged++;
+            } else {
+                kept.put(obj);
+            }
+        }
+        if (purged > 0) writeRecycleMeta(kept);
+        return purged;
+    }
+
+    private String launchApkInstall(File apkFile) {
+        try {
+            if (!apkFile.exists() || !apkFile.isFile()) return jsonErr("APK file not found");
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !getPackageManager().canRequestPackageInstalls()) {
+                runOnUiThread(() -> {
+                    try {
+                        Intent permIntent = new Intent(
+                            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            Uri.parse("package:" + getPackageName())
+                        );
+                        permIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(permIntent);
+                    } catch (Exception ignored) {}
+                });
+                JSONObject res = new JSONObject();
+                res.put("needsPermission", true);
+                res.put("ok", true);
+                return res.toString();
+            }
+            Uri uri = FileProvider.getUriForFile(
+                MainActivity.this,
+                getPackageName() + ".fileprovider",
+                apkFile
+            );
+            Intent intent = new Intent(Intent.ACTION_VIEW);
+            intent.setDataAndType(uri, "application/vnd.android.package-archive");
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            runOnUiThread(() -> {
+                try {
+                    startActivity(intent);
+                } catch (Exception ignored) {}
+            });
+            return jsonOk(new JSONObject());
+        } catch (Exception e) {
+            return jsonErr(e.getMessage());
+        }
+    }
+
+    /** Tiny loopback-only HTTP server with HTTP 206 Range support for smooth video/audio streaming */
+    private class FSLocalMediaServer {
+        private final ServerSocket serverSocket;
+        private final String token;
+        private final ExecutorService executor;
+        private volatile boolean running = true;
+
+        FSLocalMediaServer() throws IOException {
+            this.serverSocket = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"));
+            this.token = UUID.randomUUID().toString().replace("-", "");
+            this.executor = Executors.newCachedThreadPool();
+        }
+
+        int getPort() {
+            return serverSocket.getLocalPort();
+        }
+
+        String getToken() {
+            return token;
+        }
+
+        void start() {
+            Thread acceptThread = new Thread(() -> {
+                while (running) {
+                    try {
+                        final Socket client = serverSocket.accept();
+                        executor.submit(() -> handleClient(client));
+                    } catch (IOException ignored) {
+                        if (!running) break;
+                    }
+                }
+            }, "FSMediaServer");
+            acceptThread.setDaemon(true);
+            acceptThread.start();
+        }
+
+        void stop() {
+            running = false;
+            try { serverSocket.close(); } catch (IOException ignored) {}
+            executor.shutdownNow();
+        }
+
+        private Map<String, String> parseQuery(String query) {
+            Map<String, String> map = new HashMap<>();
+            if (query == null || query.isEmpty()) return map;
+            String[] pairs = query.split("&");
+            for (String pair : pairs) {
+                int eq = pair.indexOf('=');
+                if (eq <= 0) continue;
+                try {
+                    String k = URLDecoder.decode(pair.substring(0, eq), "UTF-8");
+                    String v = URLDecoder.decode(pair.substring(eq + 1), "UTF-8");
+                    map.put(k, v);
+                } catch (Exception ignored) {}
+            }
+            return map;
+        }
+
+        private void writeSimpleResponse(OutputStream out, int code, String status, String msg) throws IOException {
+            byte[] body = msg.getBytes(StandardCharsets.UTF_8);
+            String headers = "HTTP/1.1 " + code + " " + status + "\\r\\n"
+                + "Content-Type: text/plain; charset=utf-8\\r\\n"
+                + "Access-Control-Allow-Origin: *\\r\\n"
+                + "Content-Length: " + body.length + "\\r\\n"
+                + "Connection: close\\r\\n\\r\\n";
+            out.write(headers.getBytes(StandardCharsets.US_ASCII));
+            out.write(body);
+            out.flush();
+        }
+
+        private void handleClient(Socket socket) {
+            try (Socket s = socket;
+                 BufferedReader reader = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.US_ASCII));
+                 OutputStream out = new BufferedOutputStream(s.getOutputStream())) {
+
+                String requestLine = reader.readLine();
+                if (requestLine == null || requestLine.isEmpty()) return;
+                String[] parts = requestLine.split(" ");
+                if (parts.length < 2) return;
+                String method = parts[0];
+                String target = parts[1];
+
+                String rangeHeader = null;
+                String line;
+                while ((line = reader.readLine()) != null && !line.isEmpty()) {
+                    if (line.regionMatches(true, 0, "Range:", 0, 6)) {
+                        rangeHeader = line.substring(6).trim();
+                    }
+                }
+
+                if ("OPTIONS".equalsIgnoreCase(method)) {
+                    String headers = "HTTP/1.1 204 No Content\\r\\n"
+                        + "Access-Control-Allow-Origin: *\\r\\n"
+                        + "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\\r\\n"
+                        + "Access-Control-Allow-Headers: Range\\r\\n"
+                        + "Connection: close\\r\\n\\r\\n";
+                    out.write(headers.getBytes(StandardCharsets.US_ASCII));
+                    out.flush();
+                    return;
+                }
+
+                if (!"GET".equalsIgnoreCase(method) && !"HEAD".equalsIgnoreCase(method)) {
+                    writeSimpleResponse(out, 405, "Method Not Allowed", "Method Not Allowed");
+                    return;
+                }
+
+                int qIdx = target.indexOf('?');
+                String route = qIdx >= 0 ? target.substring(0, qIdx) : target;
+                Map<String, String> q = parseQuery(qIdx >= 0 ? target.substring(qIdx + 1) : "");
+                if (!token.equals(q.get("token"))) {
+                    writeSimpleResponse(out, 403, "Forbidden", "Forbidden");
+                    return;
+                }
+
+                if ("/thumb".equals(route)) {
+                    serveVideoThumb(out, q.get("path"), "HEAD".equalsIgnoreCase(method));
+                    return;
+                }
+
+                if ("/app-icon".equals(route)) {
+                    serveAppIcon(out, q.get("pkg"), "HEAD".equalsIgnoreCase(method));
+                    return;
+                }
+
+                if (!"/media".equals(route)) {
+                    writeSimpleResponse(out, 404, "Not Found", "Not Found");
+                    return;
+                }
+                String filePath = q.get("path");
+                if (filePath == null || filePath.isEmpty()) {
+                    writeSimpleResponse(out, 400, "Bad Request", "Missing path");
+                    return;
+                }
+
+                File file = new File(filePath);
+                if (!isAllowedPath(file) || !file.exists() || !file.isFile()) {
+                    writeSimpleResponse(out, 404, "Not Found", "File not found");
+                    return;
+                }
+
+                long fileLength = file.length();
+                long start = 0L;
+                long end = Math.max(0L, fileLength - 1L);
+                boolean isPartial = false;
+
+                if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
+                    String spec = rangeHeader.substring(6).trim();
+                    int comma = spec.indexOf(',');
+                    if (comma >= 0) spec = spec.substring(0, comma).trim();
+                    int dash = spec.indexOf('-');
+                    if (dash >= 0) {
+                        String sPart = spec.substring(0, dash).trim();
+                        String ePart = spec.substring(dash + 1).trim();
+                        try {
+                            if (sPart.isEmpty() && !ePart.isEmpty()) {
+                                long suffix = Long.parseLong(ePart);
+                                start = Math.max(0L, fileLength - suffix);
+                            } else {
+                                if (!sPart.isEmpty()) start = Long.parseLong(sPart);
+                                if (!ePart.isEmpty()) end = Long.parseLong(ePart);
+                            }
+                            if (end >= fileLength) end = fileLength - 1L;
+                            if (start > end || start >= fileLength) {
+                                String headers = "HTTP/1.1 416 Range Not Satisfiable\\r\\n"
+                                    + "Content-Range: bytes */" + fileLength + "\\r\\n"
+                                    + "Connection: close\\r\\n\\r\\n";
+                                out.write(headers.getBytes(StandardCharsets.US_ASCII));
+                                out.flush();
+                                return;
+                            }
+                            isPartial = true;
+                        } catch (NumberFormatException ignored) {}
+                    }
+                }
+
+                long contentLength = fileLength == 0 ? 0L : (end - start + 1L);
+                String mime = guessMimeType(file.getName());
+                StringBuilder headers = new StringBuilder();
+                headers.append(isPartial ? "HTTP/1.1 206 Partial Content\\r\\n" : "HTTP/1.1 200 OK\\r\\n");
+                headers.append("Content-Type: ").append(mime).append("\\r\\n");
+                headers.append("Accept-Ranges: bytes\\r\\n");
+                headers.append("Access-Control-Allow-Origin: *\\r\\n");
+                headers.append("Content-Length: ").append(contentLength).append("\\r\\n");
+                if (isPartial) {
+                    headers.append("Content-Range: bytes ").append(start).append("-").append(end).append("/").append(fileLength).append("\\r\\n");
+                }
+                headers.append("Cache-Control: private, max-age=300\\r\\n");
+                headers.append("Connection: close\\r\\n\\r\\n");
+                out.write(headers.toString().getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+
+                if ("HEAD".equalsIgnoreCase(method) || contentLength == 0L) return;
+
+                try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
+                    raf.seek(start);
+                    byte[] buf = new byte[64 * 1024];
+                    long remaining = contentLength;
+                    while (remaining > 0) {
+                        int toRead = (int) Math.min(buf.length, remaining);
+                        int read = raf.read(buf, 0, toRead);
+                        if (read <= 0) break;
+                        out.write(buf, 0, read);
+                        remaining -= read;
+                    }
+                    out.flush();
+                }
+            } catch (IOException ignored) {
+                // Client disconnected or seek canceled
+            }
+        }
+
+        private void serveBytes(OutputStream out, String mime, byte[] data, boolean headOnly) throws IOException {
+            String headers = "HTTP/1.1 200 OK\\r\\n"
+                + "Content-Type: " + mime + "\\r\\n"
+                + "Access-Control-Allow-Origin: *\\r\\n"
+                + "Cache-Control: private, max-age=86400\\r\\n"
+                + "Content-Length: " + data.length + "\\r\\n"
+                + "Connection: close\\r\\n\\r\\n";
+            out.write(headers.getBytes(StandardCharsets.US_ASCII));
+            if (!headOnly && data.length > 0) out.write(data);
+            out.flush();
+        }
+
+        private void serveVideoThumb(OutputStream out, String filePath, boolean headOnly) throws IOException {
+            if (filePath == null || filePath.isEmpty()) {
+                writeSimpleResponse(out, 400, "Bad Request", "Missing path");
+                return;
+            }
+            File file = new File(filePath);
+            if (!isAllowedPath(file) || !file.exists() || !file.isFile()) {
+                writeSimpleResponse(out, 404, "Not Found", "Video not found");
+                return;
+            }
+            File cacheDir = new File(getCacheDir(), "vid_thumbs");
+            if (!cacheDir.exists()) cacheDir.mkdirs();
+            String cacheKey = Integer.toHexString((file.getAbsolutePath() + ":" + file.lastModified() + ":" + file.length()).hashCode()) + "_" + file.length() + ".jpg";
+            File cached = new File(cacheDir, cacheKey);
+            if (!cached.exists()) {
+                MediaMetadataRetriever retriever = new MediaMetadataRetriever();
+                try {
+                    retriever.setDataSource(file.getAbsolutePath());
+                    Bitmap frame = retriever.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                    if (frame == null) frame = retriever.getFrameAtTime(0L);
+                    if (frame == null) {
+                        writeSimpleResponse(out, 404, "Not Found", "No frame available");
+                        return;
+                    }
+                    int maxDim = 320;
+                    int w = frame.getWidth();
+                    int h = frame.getHeight();
+                    Bitmap scaled = frame;
+                    if (w > maxDim || h > maxDim) {
+                        float ratio = Math.min((float) maxDim / w, (float) maxDim / h);
+                        scaled = Bitmap.createScaledBitmap(frame, Math.max(1, Math.round(w * ratio)), Math.max(1, Math.round(h * ratio)), true);
+                    }
+                    try (FileOutputStream fos = new FileOutputStream(cached)) {
+                        scaled.compress(Bitmap.CompressFormat.JPEG, 80, fos);
+                    }
+                    if (scaled != frame) scaled.recycle();
+                    frame.recycle();
+                } catch (Exception e) {
+                    writeSimpleResponse(out, 404, "Not Found", "Thumbnail unavailable");
+                    return;
+                } finally {
+                    try { retriever.release(); } catch (Exception ignored) {}
+                }
+            }
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            try (FileInputStream fis = new FileInputStream(cached)) {
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = fis.read(buf)) > 0) baos.write(buf, 0, n);
+            }
+            serveBytes(out, "image/jpeg", baos.toByteArray(), headOnly);
+        }
+
+        private void serveAppIcon(OutputStream out, String pkg, boolean headOnly) throws IOException {
+            if (pkg == null || pkg.isEmpty()) {
+                writeSimpleResponse(out, 400, "Bad Request", "Missing pkg");
+                return;
+            }
+            File cacheDir = new File(getCacheDir(), "app_icons");
+            if (!cacheDir.exists()) cacheDir.mkdirs();
+            String safeKey = pkg.replaceAll("[^a-zA-Z0-9._-]", "_") + ".png";
+            File cached = new File(cacheDir, safeKey);
+            if (!cached.exists()) {
+                try {
+                    PackageManager pm = getPackageManager();
+                    Drawable icon = pm.getApplicationIcon(pkg);
+                    int size = 96;
+                    Bitmap bmp;
+                    if (icon instanceof BitmapDrawable && ((BitmapDrawable) icon).getBitmap() != null) {
+                        Bitmap orig = ((BitmapDrawable) icon).getBitmap();
+                        bmp = Bitmap.createScaledBitmap(orig, size, size, true);
+                    } else {
+                        bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+                        Canvas canvas = new Canvas(bmp);
+                        icon.setBounds(0, 0, size, size);
+                        icon.draw(canvas);
+                    }
+                    try (FileOutputStream fos = new FileOutputStream(cached)) {
+                        bmp.compress(Bitmap.CompressFormat.PNG, 90, fos);
+                    }
+                    bmp.recycle();
+                } catch (Exception e) {
+                    writeSimpleResponse(out, 404, "Not Found", "Icon unavailable");
+                    return;
+                }
+            }
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            try (FileInputStream fis = new FileInputStream(cached)) {
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = fis.read(buf)) > 0) baos.write(buf, 0, n);
+            }
+            serveBytes(out, "image/png", baos.toByteArray(), headOnly);
+        }
     }
 
     private boolean checkStorageGranted() {
@@ -524,12 +1096,27 @@ public class MainActivity extends BridgeActivity {
                 JSONArray items = new JSONArray();
                 for (File f : files) {
                     JSONObject item = new JSONObject();
+                    boolean isDir = f.isDirectory();
                     item.put("name", f.getName());
                     item.put("path", f.getAbsolutePath());
-                    item.put("isDirectory", f.isDirectory());
-                    item.put("size", f.isDirectory() ? 0L : f.length());
+                    item.put("isDirectory", isDir);
+                    item.put("size", isDir ? 0L : f.length());
                     item.put("modifiedAt", f.lastModified());
                     item.put("readable", f.canRead());
+                    if (isDir) {
+                        String[] childNames = f.list();
+                        if (childNames == null) {
+                            item.put("itemCount", -1);
+                            item.put("visibleItemCount", -1);
+                        } else {
+                            int vis = 0;
+                            for (String cn : childNames) {
+                                if (cn != null && !cn.startsWith(".")) vis++;
+                            }
+                            item.put("itemCount", childNames.length);
+                            item.put("visibleItemCount", vis);
+                        }
+                    }
                     items.put(item);
                 }
                 JSONObject res = new JSONObject();
@@ -795,6 +1382,369 @@ public class MainActivity extends BridgeActivity {
                 }
                 JSONObject res = new JSONObject();
                 res.put("items", items);
+                return jsonOk(res);
+            } catch (Exception e) {
+                return jsonErr(e.getMessage());
+            }
+        }
+
+        @JavascriptInterface
+        public String getMediaServerInfo() {
+            if (mediaServer == null) return jsonErr("Media server unavailable");
+            try {
+                JSONObject res = new JSONObject();
+                res.put("baseUrl", "http://127.0.0.1:" + mediaServer.getPort());
+                res.put("token", mediaServer.getToken());
+                return jsonOk(res);
+            } catch (Exception e) {
+                return jsonErr(e.getMessage());
+            }
+        }
+
+        @JavascriptInterface
+        public String installApk(String filePath) {
+            File f = new File(filePath);
+            if (!isAllowedPath(f)) return jsonErr("Path outside storage");
+            return launchApkInstall(f);
+        }
+
+        @JavascriptInterface
+        public String listZipEntries(String zipPath) {
+            try {
+                File f = new File(zipPath);
+                if (!isAllowedPath(f) || !f.isFile()) return jsonErr("Archive not found");
+                JSONArray items = new JSONArray();
+                try (ZipFile zip = new ZipFile(f)) {
+                    Enumeration<? extends ZipEntry> entries = zip.entries();
+                    int count = 0;
+                    while (entries.hasMoreElements() && count < 1000) {
+                        ZipEntry entry = entries.nextElement();
+                        JSONObject obj = new JSONObject();
+                        obj.put("name", entry.getName());
+                        obj.put("size", Math.max(0L, entry.getSize()));
+                        obj.put("compressedSize", Math.max(0L, entry.getCompressedSize()));
+                        obj.put("isDir", entry.isDirectory());
+                        items.put(obj);
+                        count++;
+                    }
+                }
+                JSONObject res = new JSONObject();
+                res.put("items", items);
+                return jsonOk(res);
+            } catch (Exception e) {
+                return jsonErr(e.getMessage());
+            }
+        }
+
+        @JavascriptInterface
+        public String extractZipEntryAndInstallApk(String zipPath, String entryName) {
+            try {
+                File zipFile = new File(zipPath);
+                if (!isAllowedPath(zipFile) || !zipFile.isFile()) return jsonErr("Archive not found");
+                File outDir = new File(getCacheDir(), "apk_install");
+                if (outDir.exists()) {
+                    File[] old = outDir.listFiles();
+                    if (old != null) {
+                        for (File o : old) deleteRecursive(o);
+                    }
+                } else {
+                    outDir.mkdirs();
+                }
+                String baseName = entryName;
+                int slash = baseName.lastIndexOf('/');
+                if (slash >= 0) baseName = baseName.substring(slash + 1);
+                String safeName = sanitizeName(baseName);
+                if (safeName.isEmpty() || !safeName.toLowerCase(Locale.US).endsWith(".apk")) {
+                    return jsonErr("Entry is not a valid APK");
+                }
+                File target = new File(outDir, safeName);
+                try (ZipFile zip = new ZipFile(zipFile)) {
+                    ZipEntry entry = zip.getEntry(entryName);
+                    if (entry == null || entry.isDirectory()) return jsonErr("APK entry not found in archive");
+                    try (InputStream in = zip.getInputStream(entry);
+                         FileOutputStream out = new FileOutputStream(target)) {
+                        byte[] buf = new byte[32 * 1024];
+                        int n;
+                        while ((n = in.read(buf)) > 0) {
+                            out.write(buf, 0, n);
+                        }
+                    }
+                }
+                return launchApkInstall(target);
+            } catch (Exception e) {
+                return jsonErr(e.getMessage());
+            }
+        }
+
+        @JavascriptInterface
+        public String moveToRecycleBin(String itemPath) {
+            try {
+                purgeExpiredRecycleInternal();
+                File src = new File(itemPath);
+                if (!isAllowedPath(src) || !src.exists()) return jsonErr("Item not found");
+                if (src.getCanonicalPath().equals(Environment.getExternalStorageDirectory().getCanonicalPath())) {
+                    return jsonErr("Cannot delete storage root");
+                }
+                File binDir = getRecycleDir();
+                String id = UUID.randomUUID().toString();
+                String storedName = id + "_" + src.getName();
+                File dest = new File(binDir, storedName);
+                long size = computeSizeRecursive(src);
+                boolean isDir = src.isDirectory();
+                String origPath = src.getAbsolutePath();
+                String origName = src.getName();
+                if (!src.renameTo(dest)) {
+                    copyRecursive(src, dest);
+                    deleteRecursive(src);
+                }
+                JSONArray meta = readRecycleMeta();
+                JSONObject entry = new JSONObject();
+                entry.put("id", id);
+                entry.put("name", origName);
+                entry.put("storedName", storedName);
+                entry.put("originalPath", origPath);
+                entry.put("isDirectory", isDir);
+                entry.put("size", size);
+                entry.put("trashedAt", System.currentTimeMillis());
+                meta.put(entry);
+                writeRecycleMeta(meta);
+                JSONObject res = new JSONObject();
+                res.put("id", id);
+                return jsonOk(res);
+            } catch (Exception e) {
+                return jsonErr(e.getMessage());
+            }
+        }
+
+        @JavascriptInterface
+        public String listRecycleBin() {
+            try {
+                purgeExpiredRecycleInternal();
+                JSONArray meta = readRecycleMeta();
+                JSONArray items = new JSONArray();
+                for (int i = 0; i < meta.length(); i++) {
+                    JSONObject o = meta.optJSONObject(i);
+                    if (o == null) continue;
+                    JSONObject clean = new JSONObject();
+                    clean.put("id", o.optString("id"));
+                    clean.put("name", o.optString("name"));
+                    clean.put("originalPath", o.optString("originalPath"));
+                    clean.put("isDirectory", o.optBoolean("isDirectory", false));
+                    clean.put("size", o.optLong("size", 0L));
+                    clean.put("trashedAt", o.optLong("trashedAt", System.currentTimeMillis()));
+                    items.put(clean);
+                }
+                JSONObject res = new JSONObject();
+                res.put("items", items);
+                return jsonOk(res);
+            } catch (Exception e) {
+                return jsonErr(e.getMessage());
+            }
+        }
+
+        @JavascriptInterface
+        public String restoreFromRecycleBin(String id) {
+            try {
+                JSONArray meta = readRecycleMeta();
+                JSONArray remaining = new JSONArray();
+                File binDir = getRecycleDir();
+                boolean restored = false;
+                String restoredPath = "";
+                for (int i = 0; i < meta.length(); i++) {
+                    JSONObject o = meta.optJSONObject(i);
+                    if (o == null) continue;
+                    if (id.equals(o.optString("id"))) {
+                        File stored = new File(binDir, o.optString("storedName", ""));
+                        if (stored.exists()) {
+                            String origPath = o.optString("originalPath", "");
+                            File origFile = new File(origPath);
+                            File parent = origFile.getParentFile();
+                            if (parent == null || !isAllowedPath(parent)) {
+                                parent = Environment.getExternalStorageDirectory();
+                            }
+                            if (!parent.exists()) parent.mkdirs();
+                            File dest = resolveUniqueTarget(parent, o.optString("name", stored.getName()), stored.isDirectory());
+                            if (!stored.renameTo(dest)) {
+                                copyRecursive(stored, dest);
+                                deleteRecursive(stored);
+                            }
+                            restoredPath = dest.getAbsolutePath();
+                            restored = true;
+                        }
+                    } else {
+                        remaining.put(o);
+                    }
+                }
+                writeRecycleMeta(remaining);
+                if (!restored) return jsonErr("Item not found in Recycle Bin");
+                JSONObject res = new JSONObject();
+                res.put("path", restoredPath);
+                return jsonOk(res);
+            } catch (Exception e) {
+                return jsonErr(e.getMessage());
+            }
+        }
+
+        @JavascriptInterface
+        public String deleteRecycleBinItem(String id) {
+            try {
+                JSONArray meta = readRecycleMeta();
+                JSONArray remaining = new JSONArray();
+                File binDir = getRecycleDir();
+                for (int i = 0; i < meta.length(); i++) {
+                    JSONObject o = meta.optJSONObject(i);
+                    if (o == null) continue;
+                    if (id.equals(o.optString("id"))) {
+                        File stored = new File(binDir, o.optString("storedName", ""));
+                        if (stored.exists()) deleteRecursive(stored);
+                    } else {
+                        remaining.put(o);
+                    }
+                }
+                writeRecycleMeta(remaining);
+                return jsonOk(new JSONObject());
+            } catch (Exception e) {
+                return jsonErr(e.getMessage());
+            }
+        }
+
+        @JavascriptInterface
+        public String emptyRecycleBin() {
+            try {
+                JSONArray meta = readRecycleMeta();
+                File binDir = getRecycleDir();
+                for (int i = 0; i < meta.length(); i++) {
+                    JSONObject o = meta.optJSONObject(i);
+                    if (o == null) continue;
+                    File stored = new File(binDir, o.optString("storedName", ""));
+                    if (stored.exists()) deleteRecursive(stored);
+                }
+                writeRecycleMeta(new JSONArray());
+                return jsonOk(new JSONObject());
+            } catch (Exception e) {
+                return jsonErr(e.getMessage());
+            }
+        }
+
+        @JavascriptInterface
+        public String purgeExpiredRecycleBin() {
+            try {
+                int purged = purgeExpiredRecycleInternal();
+                JSONObject res = new JSONObject();
+                res.put("purged", purged);
+                return jsonOk(res);
+            } catch (Exception e) {
+                return jsonErr(e.getMessage());
+            }
+        }
+
+        @JavascriptInterface
+        public String listInstalledApps() {
+            try {
+                PackageManager pm = getPackageManager();
+                List<PackageInfo> packages = pm.getInstalledPackages(0);
+                JSONArray items = new JSONArray();
+                for (PackageInfo pi : packages) {
+                    ApplicationInfo ai = pi.applicationInfo;
+                    if (ai == null) continue;
+                    boolean isSystem = (ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
+                    CharSequence labelSeq = pm.getApplicationLabel(ai);
+                    String label = labelSeq != null ? labelSeq.toString() : ai.packageName;
+                    String apkPath = ai.sourceDir != null ? ai.sourceDir : "";
+                    long apkSize = 0L;
+                    if (!apkPath.isEmpty()) {
+                        File apkFile = new File(apkPath);
+                        if (apkFile.exists()) apkSize = apkFile.length();
+                    }
+                    long versionCode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                        ? pi.getLongVersionCode()
+                        : pi.versionCode;
+                    boolean canLaunch = pm.getLaunchIntentForPackage(ai.packageName) != null;
+
+                    JSONObject obj = new JSONObject();
+                    obj.put("packageName", ai.packageName);
+                    obj.put("label", label);
+                    obj.put("versionName", pi.versionName == null ? "" : pi.versionName);
+                    obj.put("versionCode", versionCode);
+                    obj.put("isSystem", isSystem);
+                    obj.put("size", apkSize);
+                    obj.put("installedAt", pi.firstInstallTime);
+                    obj.put("updatedAt", pi.lastUpdateTime);
+                    obj.put("apkPath", apkPath);
+                    obj.put("canLaunch", canLaunch);
+                    items.put(obj);
+                }
+                JSONObject res = new JSONObject();
+                res.put("items", items);
+                return jsonOk(res);
+            } catch (Exception e) {
+                return jsonErr(e.getMessage());
+            }
+        }
+
+        @JavascriptInterface
+        public String launchApp(String packageName) {
+            try {
+                Intent launchIntent = getPackageManager().getLaunchIntentForPackage(packageName);
+                if (launchIntent == null) return jsonErr("App cannot be launched directly");
+                launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                runOnUiThread(() -> {
+                    try { startActivity(launchIntent); } catch (Exception ignored) {}
+                });
+                return jsonOk(new JSONObject());
+            } catch (Exception e) {
+                return jsonErr(e.getMessage());
+            }
+        }
+
+        @JavascriptInterface
+        public String openAppInfo(String packageName) {
+            try {
+                Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                intent.setData(Uri.parse("package:" + packageName));
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                runOnUiThread(() -> {
+                    try { startActivity(intent); } catch (Exception ignored) {}
+                });
+                return jsonOk(new JSONObject());
+            } catch (Exception e) {
+                return jsonErr(e.getMessage());
+            }
+        }
+
+        @JavascriptInterface
+        public String uninstallApp(String packageName) {
+            try {
+                Intent intent = new Intent(Intent.ACTION_DELETE);
+                intent.setData(Uri.parse("package:" + packageName));
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                runOnUiThread(() -> {
+                    try { startActivity(intent); } catch (Exception ignored) {}
+                });
+                return jsonOk(new JSONObject());
+            } catch (Exception e) {
+                return jsonErr(e.getMessage());
+            }
+        }
+
+        @JavascriptInterface
+        public String backupAppApk(String packageName) {
+            try {
+                PackageManager pm = getPackageManager();
+                ApplicationInfo ai = pm.getApplicationInfo(packageName, 0);
+                if (ai.sourceDir == null || ai.sourceDir.isEmpty()) return jsonErr("APK source unavailable");
+                File src = new File(ai.sourceDir);
+                if (!src.exists()) return jsonErr("APK file not accessible");
+                File backupDir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "AppBackups");
+                if (!backupDir.exists()) backupDir.mkdirs();
+                PackageInfo pi = pm.getPackageInfo(packageName, 0);
+                String label = String.valueOf(pm.getApplicationLabel(ai)).replaceAll("[^a-zA-Z0-9._ -]", "_").trim();
+                if (label.isEmpty()) label = packageName;
+                String ver = pi.versionName == null ? "1" : pi.versionName.replaceAll("[^a-zA-Z0-9._-]", "_");
+                File dest = resolveUniqueTarget(backupDir, label + "_v" + ver + ".apk", false);
+                copyFileContent(src, dest);
+                JSONObject res = new JSONObject();
+                res.put("path", dest.getAbsolutePath());
                 return jsonOk(res);
             } catch (Exception e) {
                 return jsonErr(e.getMessage());

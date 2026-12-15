@@ -50,6 +50,12 @@ export interface FileNode {
   isSample?: boolean;
   /** Absolute Android filesystem path when running inside native APK */
   nativePath?: string;
+  /** Original path or Recycle Bin entry ID for native Recycle Bin items */
+  originalPath?: string;
+  recycleBinId?: string;
+  /** Child counts reported directly by Android filesystem so unopened folders show real counts */
+  itemCount?: number;
+  visibleItemCount?: number;
 }
 
 export type NavSection =
@@ -66,9 +72,12 @@ export type NavSection =
   | 'favorites'
   | 'recent'
   | 'trash'
-  | 'analyzer';
+  | 'analyzer'
+  | 'apps'
+  | 'tools';
 
 export type ViewMode = 'list' | 'grid';
+export type ItemSize = 'sm' | 'md' | 'lg';
 export type SortKey = 'name' | 'size' | 'modifiedAt' | 'type';
 export type SortDir = 'asc' | 'desc';
 
@@ -77,11 +86,20 @@ export interface ClipboardState {
   nodeIds: string[];
 }
 
+export interface FolderSortPref {
+  sortKey: SortKey;
+  sortDir: SortDir;
+  viewMode?: ViewMode;
+  itemSize?: ItemSize;
+}
+
 export interface AppSettings {
   theme: 'light' | 'dark';
   viewMode: ViewMode;
+  itemSize: ItemSize;
   sortKey: SortKey;
   sortDir: SortDir;
+  folderSorts?: Record<string, FolderSortPref>;
   showHidden: boolean;
   dualPane: boolean;
 }

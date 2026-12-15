@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   ArrowLeft,
@@ -19,6 +19,7 @@ import {
   Scissors,
   Search,
   ShieldAlert,
+  SlidersHorizontal,
   Star,
   Trash2,
   Upload,
@@ -27,6 +28,7 @@ import {
 import {
   FileCategory,
   FileNode,
+  ItemSize,
   NavSection,
   SortDir,
   SortKey,
@@ -57,7 +59,9 @@ interface ExplorerPaneProps {
   context: PaneContext;
   allNodes: FileNode[];
   nodesById: Record<string, FileNode>;
+  loadedFolderIds?: Set<string>;
   viewMode: ViewMode;
+  itemSize: ItemSize;
   sortKey: SortKey;
   sortDir: SortDir;
   showHidden: boolean;
@@ -86,9 +90,9 @@ interface ExplorerPaneProps {
   onEmptyTrash: () => void;
   onMoveDrop: (draggedIds: string[], targetFolderId: string) => void;
   onExternalFilesDrop: (files: FileList, targetFolderId: string) => void;
-  onTriggerUpload: (targetFolderId: string) => void;
   onTriggerNewFolder: (targetFolderId: string) => void;
   onSortChange: (key: SortKey) => void;
+  onOpenViewOptions?: () => void;
   searchQuery: string;
   onSearchChange?: (q: string) => void;
   compact?: boolean;
@@ -109,7 +113,9 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
   context,
   allNodes,
   nodesById,
+  loadedFolderIds,
   viewMode,
+  itemSize,
   sortKey,
   sortDir,
   showHidden,
@@ -138,8 +144,8 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
   onEmptyTrash,
   onMoveDrop,
   onExternalFilesDrop,
-  onTriggerUpload,
   onTriggerNewFolder,
+  onOpenViewOptions,
   searchQuery,
   onSearchChange,
   compact = false,
@@ -152,9 +158,15 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
   const [isPaneDragOver, setIsPaneDragOver] = useState(false);
   const [contextMenu, setContextMenu] = useState<MenuPos | null>(null);
   const [paneSearch, setPaneSearch] = useState('');
+  const [visibleLimit, setVisibleLimit] = useState(80);
   const dragCounter = useRef(0);
 
   const effectiveQuery = (onSearchChange ? searchQuery : paneSearch).trim().toLowerCase();
+
+  // Reset progressive render window when folder/mode/query/sort changes
+  useEffect(() => {
+    setVisibleLimit(80);
+  }, [context.mode, context.folderId, context.category, effectiveQuery, sortKey, sortDir]);
 
   const currentFolder = context.folderId ? nodesById[context.folderId] : null;
   const currentPath =
@@ -191,6 +203,21 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
     }
     return counts;
   }, [allNodes, showHidden]);
+
+  const getFolderCountLabel = (folder: FileNode): string => {
+    // Prefer live loaded child count if this folder has been opened or has loaded children in memory
+    if (!folder.nativePath || loadedFolderIds?.has(folder.id)) {
+      const n = folderItemCounts.get(folder.id) || 0;
+      return `${n} ${n === 1 ? 'item' : 'items'}`;
+    }
+    const nativeCount = showHidden ? folder.itemCount : folder.visibleItemCount;
+    if (typeof nativeCount === 'number') {
+      if (nativeCount < 0) return 'Restricted';
+      return `${nativeCount} ${nativeCount === 1 ? 'item' : 'items'}`;
+    }
+    const live = folderItemCounts.get(folder.id) || 0;
+    return `${live} ${live === 1 ? 'item' : 'items'}`;
+  };
 
   const items = useMemo(() => {
     let list: FileNode[] = [];
@@ -268,6 +295,8 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
   }, [allNodes, context, effectiveQuery, showHidden, sortKey, sortDir]);
 
   const visibleFiles = useMemo(() => items.filter((i) => i.kind === 'file'), [items]);
+  const displayedItems = useMemo(() => items.slice(0, visibleLimit), [items, visibleLimit]);
+  const remainingCount = Math.max(0, items.length - displayedItems.length);
   const allVisibleSelected =
     items.length > 0 && items.every((item) => selectedIds.has(item.id));
 
@@ -563,6 +592,18 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
             </button>
           )}
 
+          {onOpenViewOptions && (
+            <button
+              type="button"
+              onClick={onOpenViewOptions}
+              title="View and sort options"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11.5px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 whitespace-nowrap"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">View</span>
+            </button>
+          )}
+
           {items.length > 0 && (
             <button
               onClick={handleToggleSelectAll}
@@ -604,7 +645,16 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
       )}
 
       {/* Main Directory List / Grid */}
-      <div className="flex-1 overflow-y-auto explorer-scroll relative">
+      <div
+        onScroll={(e) => {
+          if (remainingCount <= 0) return;
+          const el = e.currentTarget;
+          if (el.scrollHeight - el.scrollTop - el.clientHeight < 320) {
+            setVisibleLimit((prev) => prev + 80);
+          }
+        }}
+        className="flex-1 overflow-y-auto explorer-scroll relative"
+      >
         {items.length === 0 ? (
           <div className="h-full min-h-[280px] flex flex-col items-center justify-center px-6 py-12 text-center">
             <div className="w-14 h-14 rounded-2xl bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-slate-400 dark:text-slate-500 mb-3">
@@ -623,25 +673,18 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
               {effectiveQuery
                 ? `No files matched "${effectiveQuery}".`
                 : context.mode === 'trash'
-                  ? 'Deleted items appear here until permanently removed.'
-                  : context.mode === 'favorites'
-                    ? 'Tap the star icon on any file or folder to pin it here.'
-                    : 'Drag files from your computer here, upload files, or create a folder.'}
+                  ? 'Deleted items are kept here for 30 days before permanent deletion.'
+                : context.mode === 'favorites'
+                  ? 'Tap the star icon on any file or folder to pin it here.'
+                  : 'Create a new folder or drag files here.'}
             </p>
             {!effectiveQuery && context.mode === 'folder' && (
               <div className="mt-4 flex items-center gap-2">
                 <button
-                  onClick={() => onTriggerUpload(targetUploadFolderId)}
+                  onClick={() => onTriggerNewFolder(targetUploadFolderId)}
                   className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-[13px] font-medium bg-[#1D6FD8] text-white hover:bg-blue-700 transition-colors"
                 >
-                  <Upload className="w-4 h-4" />
-                  <span>Upload</span>
-                </button>
-                <button
-                  onClick={() => onTriggerNewFolder(targetUploadFolderId)}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-[13px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors"
-                >
-                  <FolderPlus className="w-4 h-4 text-amber-500" />
+                  <FolderPlus className="w-4 h-4" />
                   <span>New Folder</span>
                 </button>
               </div>
@@ -650,14 +693,18 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
         ) : viewMode === 'list' ? (
           /* Authentic EX File Manager 2-line rows with right-side circular checkboxes */
           <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
-            {items.map((item) => {
+            {displayedItems.map((item) => {
               const isSelected = selectedIds.has(item.id);
               const isCut = cutIds.has(item.id);
               const isDropHere = dropTargetFolderId === item.id;
-              const childCount = folderItemCounts.get(item.id) || 0;
               const dateText = formatDateShort(
                 item.trashed && item.trashedAt ? item.trashedAt : item.modifiedAt
               );
+              const rowPad =
+                itemSize === 'sm' ? 'py-1.5 px-3 gap-2.5' : itemSize === 'lg' ? 'py-3.5 px-4 gap-4' : 'py-2.5 px-4 gap-3.5';
+              const iconSz = itemSize === 'sm' ? 'sm' : itemSize === 'lg' ? 'lg' : 'md';
+              const titleCls =
+                itemSize === 'sm' ? 'text-[13px]' : itemSize === 'lg' ? 'text-[15px]' : 'text-[14px]';
 
               return (
                 <div
@@ -681,7 +728,7 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
                   }}
                   onClick={(e) => handleRowClick(item, e)}
                   onContextMenu={(e) => handleContextMenu(item, e)}
-                  className={`group flex items-center gap-3.5 px-4 py-2.5 transition-colors cursor-pointer select-none ${
+                  className={`group flex items-center ${rowPad} transition-colors cursor-pointer select-none ${
                     isDropHere
                       ? 'bg-blue-50 dark:bg-blue-500/20 ring-1 ring-inset ring-blue-500'
                       : isSelected
@@ -689,25 +736,31 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
                         : 'hover:bg-slate-50 dark:hover:bg-slate-800/45'
                   } ${isCut ? 'opacity-50' : ''}`}
                 >
-                  <FileIcon node={item} size="md" />
+                  <div className={itemSize === 'lg' ? 'w-14 shrink-0' : 'shrink-0'}>
+                    <FileIcon node={item} size={iconSz} />
+                  </div>
 
                   <div className="flex-1 min-w-0">
-                    <div className="text-[14px] font-medium text-slate-900 dark:text-slate-100 truncate">
+                    <div className={`${titleCls} font-medium text-slate-900 dark:text-slate-100 truncate`}>
                       {item.name}
                     </div>
                     <div className="mt-0.5 flex items-center gap-1.5 text-[12px] text-slate-500 dark:text-slate-400 font-mono tabular-nums truncate">
                       <span>
                         {item.kind === 'folder'
-                          ? `${childCount} ${childCount === 1 ? 'item' : 'items'}`
+                          ? getFolderCountLabel(item)
                           : formatBytes(item.size)}
                       </span>
                       <span aria-hidden="true">|</span>
                       <span>{dateText}</span>
-                      {(effectiveQuery || context.mode !== 'folder') && item.parentId && (
+                      {(effectiveQuery || context.mode !== 'folder') && (item.originalPath || item.parentId) && (
                         <>
                           <span aria-hidden="true" className="hidden sm:inline">|</span>
                           <span className="hidden sm:inline truncate text-slate-400 dark:text-slate-500">
-                            {buildNodePath(item.parentId, nodesById)}
+                            {item.originalPath
+                              ? item.originalPath
+                              : item.parentId
+                                ? buildNodePath(item.parentId, nodesById)
+                                : ''}
                           </span>
                         </>
                       )}
@@ -762,19 +815,26 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
             })}
           </div>
         ) : (
-          /* EX File Manager Grid View */
+          /* EX File Manager Grid View scaled by itemSize */
           <div
-            className={`p-3 sm:p-4 grid gap-3 ${
+            className={`p-2 sm:p-4 grid ${
               compact
-                ? 'grid-cols-3 sm:grid-cols-3'
-                : 'grid-cols-3 sm:grid-cols-4 md:grid-cols-5 xl:grid-cols-6'
+                ? itemSize === 'lg'
+                  ? 'grid-cols-2 sm:grid-cols-3 gap-2 sm:gap-3'
+                  : itemSize === 'sm'
+                    ? 'grid-cols-5 sm:grid-cols-4 gap-1 sm:gap-2'
+                    : 'grid-cols-4 sm:grid-cols-3 gap-1.5 sm:gap-3'
+                : itemSize === 'sm'
+                  ? 'grid-cols-5 sm:grid-cols-5 md:grid-cols-7 xl:grid-cols-8 gap-1 sm:gap-2'
+                  : itemSize === 'lg'
+                    ? 'grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-2.5 sm:gap-4'
+                    : 'grid-cols-4 sm:grid-cols-4 md:grid-cols-5 xl:grid-cols-6 gap-1.5 sm:gap-3'
             }`}
           >
-            {items.map((item) => {
+            {displayedItems.map((item) => {
               const isSelected = selectedIds.has(item.id);
               const isCut = cutIds.has(item.id);
               const isDropHere = dropTargetFolderId === item.id;
-              const childCount = folderItemCounts.get(item.id) || 0;
 
               return (
                 <div
@@ -798,7 +858,9 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
                   }}
                   onClick={(e) => handleRowClick(item, e)}
                   onContextMenu={(e) => handleContextMenu(item, e)}
-                  className={`group relative rounded-xl p-2 transition-colors cursor-pointer select-none flex flex-col items-center text-center border ${
+                  className={`group relative rounded-xl ${
+                    itemSize === 'sm' ? 'p-1' : itemSize === 'lg' ? 'p-2 sm:p-3' : 'p-1 sm:p-2'
+                  } transition-colors cursor-pointer select-none flex flex-col items-center text-center border ${
                     isDropHere
                       ? 'border-blue-500 bg-blue-50 dark:bg-blue-500/20'
                       : isSelected
@@ -806,32 +868,55 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
                         : 'border-transparent hover:bg-slate-50 dark:hover:bg-slate-800/50 hover:border-slate-200 dark:hover:border-slate-700'
                   } ${isCut ? 'opacity-50' : ''}`}
                 >
-                  <div className="relative w-full mb-2">
-                    <FileIcon node={item} size="lg" />
+                  <div className="relative w-full mb-1 sm:mb-2 flex items-center justify-center">
+                    <FileIcon
+                      node={item}
+                      size={itemSize === 'sm' ? 'md' : 'lg'}
+                    />
                     <button
                       type="button"
                       aria-label={`Select ${item.name}`}
                       onClick={(e) => handleToggleOne(item.id, e)}
-                      className={`absolute top-1.5 right-1.5 w-5 h-5 rounded-full border-2 flex items-center justify-center transition-all ${
+                      className={`absolute top-0.5 right-0.5 sm:top-1.5 sm:right-1.5 w-4 h-4 sm:w-5 sm:h-5 rounded-full border-2 flex items-center justify-center transition-all ${
                         isSelected
                           ? 'bg-[#1D6FD8] border-[#1D6FD8] text-white opacity-100'
                           : 'bg-white/90 dark:bg-slate-900/90 border-slate-300 dark:border-slate-600 opacity-0 group-hover:opacity-100'
                       }`}
                     >
-                      {isSelected && <Check className="w-3 h-3 stroke-[3]" />}
+                      {isSelected && <Check className="w-2.5 h-2.5 sm:w-3 sm:h-3 stroke-[3]" />}
                     </button>
                   </div>
-                  <div className="text-[12.5px] font-medium text-slate-900 dark:text-slate-100 truncate w-full px-0.5">
+                  <div
+                    className={`${
+                      itemSize === 'sm'
+                        ? 'text-[10.5px] sm:text-[11.5px]'
+                        : itemSize === 'lg'
+                          ? 'text-[12.5px] sm:text-[13.5px]'
+                          : 'text-[11px] sm:text-[12.5px]'
+                    } font-medium text-slate-900 dark:text-slate-100 truncate w-full px-0.5 leading-tight`}
+                  >
                     {item.name}
                   </div>
-                  <div className="mt-0.5 text-[11px] font-mono tabular-nums text-slate-400 dark:text-slate-500 truncate w-full">
+                  <div className="mt-0.5 text-[9.5px] sm:text-[11px] font-mono tabular-nums text-slate-400 dark:text-slate-500 truncate w-full">
                     {item.kind === 'folder'
-                      ? `${childCount} ${childCount === 1 ? 'item' : 'items'}`
+                      ? getFolderCountLabel(item)
                       : formatBytes(item.size)}
                   </div>
                 </div>
               );
             })}
+          </div>
+        )}
+
+        {remainingCount > 0 && (
+          <div className="py-4 flex justify-center">
+            <button
+              type="button"
+              onClick={() => setVisibleLimit((prev) => prev + 80)}
+              className="px-4 py-2 rounded-lg text-[12.5px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors"
+            >
+              Show more ({remainingCount} remaining)
+            </button>
           </div>
         )}
 
@@ -982,7 +1067,7 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
                 </button>
                 {contextMenu.node.kind === 'file' &&
                   getExtension(contextMenu.node.name) === 'zip' &&
-                  contextMenu.node.hasBlob && (
+                  (contextMenu.node.hasBlob || contextMenu.node.nativePath) && (
                     <button
                       onClick={() => {
                         onExtract(contextMenu.node);

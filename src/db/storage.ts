@@ -10,8 +10,10 @@ const SETTINGS_STORAGE_KEY = 'exfm_settings_v1';
 export const DEFAULT_SETTINGS: AppSettings = {
   theme: 'light',
   viewMode: 'list',
+  itemSize: 'md',
   sortKey: 'name',
   sortDir: 'asc',
+  folderSorts: {},
   showHidden: false,
   dualPane: false,
 };

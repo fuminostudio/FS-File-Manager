@@ -128,6 +128,7 @@ export function getEffectiveExtension(name: string): string {
 export function isTextEditable(node: FileNode): boolean {
   if (node.kind !== 'file') return false;
   if (typeof node.textContent === 'string') return true;
+  const rawExt = getExtension(node.name);
   const ext = getEffectiveExtension(node.name);
   if (
     node.mimeType.startsWith('text/') ||
@@ -139,7 +140,19 @@ export function isTextEditable(node: FileNode): boolean {
   ) {
     return true;
   }
-  return CODE_EXTENSIONS.has(ext);
+  if (CODE_EXTENSIONS.has(ext)) return true;
+  // Files without any "." extension default to plain text reader/editor
+  if (
+    rawExt === '' &&
+    !node.mimeType.startsWith('image/') &&
+    !node.mimeType.startsWith('audio/') &&
+    !node.mimeType.startsWith('video/') &&
+    node.mimeType !== 'application/pdf' &&
+    node.mimeType !== 'application/vnd.android.package-archive'
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export function isCodeLanguage(name: string): boolean {

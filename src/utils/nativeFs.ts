@@ -20,6 +20,21 @@ export interface NativePermissionBridge {
   writeFileBase64?: (dirPath: string, fileName: string, base64: string) => string;
   openFileExternally?: (filePath: string, mimeType: string) => string;
   scanCategory?: (category: string, maxResults: number) => string;
+  getMediaServerInfo?: () => string;
+  installApk?: (filePath: string) => string;
+  listZipEntries?: (zipPath: string) => string;
+  extractZipEntryAndInstallApk?: (zipPath: string, entryName: string) => string;
+  moveToRecycleBin?: (itemPath: string) => string;
+  listRecycleBin?: () => string;
+  restoreFromRecycleBin?: (id: string) => string;
+  deleteRecycleBinItem?: (id: string) => string;
+  emptyRecycleBin?: () => string;
+  purgeExpiredRecycleBin?: () => string;
+  listInstalledApps?: () => string;
+  launchApp?: (packageName: string) => string;
+  openAppInfo?: (packageName: string) => string;
+  uninstallApp?: (packageName: string) => string;
+  backupAppApk?: (packageName: string) => string;
 }
 
 declare global {
@@ -36,6 +51,21 @@ export interface NativeDirEntry {
   size: number;
   modifiedAt: number;
   readable?: boolean;
+  itemCount?: number;
+  visibleItemCount?: number;
+}
+
+export interface InstalledAppInfo {
+  packageName: string;
+  label: string;
+  versionName: string;
+  versionCode: number;
+  isSystem: boolean;
+  size: number;
+  installedAt: number;
+  updatedAt: number;
+  apkPath: string;
+  canLaunch: boolean;
 }
 
 interface NativeResult<T = unknown> {
@@ -47,6 +77,27 @@ interface NativeResult<T = unknown> {
   truncated?: boolean;
   base64?: string;
   size?: number;
+  baseUrl?: string;
+  token?: string;
+  needsPermission?: boolean;
+  purged?: number;
+  id?: string;
+}
+
+export interface NativeRecycleEntry {
+  id: string;
+  name: string;
+  originalPath: string;
+  isDirectory: boolean;
+  size: number;
+  trashedAt: number;
+}
+
+export interface NativeZipEntry {
+  name: string;
+  size: number;
+  compressedSize: number;
+  isDir: boolean;
 }
 
 interface NativeRootRaw {
@@ -230,6 +281,111 @@ export function scanNativeCategory(
   return res.ok && Array.isArray(res.items) ? res.items : [];
 }
 
+export function getNativeMediaUrl(filePath: string): string | null {
+  if (!window.FSNativeBridge?.getMediaServerInfo) return null;
+  const info = parseResult(window.FSNativeBridge.getMediaServerInfo());
+  if (!info.ok || !info.baseUrl || !info.token) return null;
+  return `${info.baseUrl}/media?token=${encodeURIComponent(info.token)}&path=${encodeURIComponent(
+    filePath
+  )}`;
+}
+
+export function getNativeVideoThumbUrl(filePath: string): string | null {
+  if (!window.FSNativeBridge?.getMediaServerInfo) return null;
+  const info = parseResult(window.FSNativeBridge.getMediaServerInfo());
+  if (!info.ok || !info.baseUrl || !info.token) return null;
+  return `${info.baseUrl}/thumb?token=${encodeURIComponent(info.token)}&path=${encodeURIComponent(
+    filePath
+  )}`;
+}
+
+export function getNativeAppIconUrl(packageName: string): string | null {
+  if (!window.FSNativeBridge?.getMediaServerInfo) return null;
+  const info = parseResult(window.FSNativeBridge.getMediaServerInfo());
+  if (!info.ok || !info.baseUrl || !info.token) return null;
+  return `${info.baseUrl}/app-icon?token=${encodeURIComponent(info.token)}&pkg=${encodeURIComponent(
+    packageName
+  )}`;
+}
+
+export function listNativeInstalledApps(): {
+  ok: boolean;
+  apps: InstalledAppInfo[];
+  error?: string;
+} {
+  const res = parseResult<InstalledAppInfo[]>(window.FSNativeBridge?.listInstalledApps?.());
+  return {
+    ok: res.ok,
+    apps: Array.isArray(res.items) ? res.items : [],
+    error: res.error,
+  };
+}
+
+export function launchNativeApp(packageName: string): NativeResult {
+  return parseResult(window.FSNativeBridge?.launchApp?.(packageName));
+}
+
+export function openNativeAppInfo(packageName: string): NativeResult {
+  return parseResult(window.FSNativeBridge?.openAppInfo?.(packageName));
+}
+
+export function uninstallNativeApp(packageName: string): NativeResult {
+  return parseResult(window.FSNativeBridge?.uninstallApp?.(packageName));
+}
+
+export function backupNativeAppApk(packageName: string): NativeResult {
+  return parseResult(window.FSNativeBridge?.backupAppApk?.(packageName));
+}
+
+export function installNativeApk(filePath: string): NativeResult {
+  return parseResult(window.FSNativeBridge?.installApk?.(filePath));
+}
+
+export function listNativeZipEntries(zipPath: string): {
+  ok: boolean;
+  entries: NativeZipEntry[];
+  error?: string;
+} {
+  const res = parseResult<NativeZipEntry[]>(window.FSNativeBridge?.listZipEntries?.(zipPath));
+  return {
+    ok: res.ok,
+    entries: Array.isArray(res.items) ? res.items : [],
+    error: res.error,
+  };
+}
+
+export function installNativeApkFromZip(zipPath: string, entryName: string): NativeResult {
+  return parseResult(window.FSNativeBridge?.extractZipEntryAndInstallApk?.(zipPath, entryName));
+}
+
+export function moveNativeToRecycleBin(itemPath: string): NativeResult {
+  return parseResult(window.FSNativeBridge?.moveToRecycleBin?.(itemPath));
+}
+
+export function listNativeRecycleBin(): NativeRecycleEntry[] {
+  const res = parseResult<NativeRecycleEntry[]>(window.FSNativeBridge?.listRecycleBin?.());
+  return res.ok && Array.isArray(res.items) ? res.items : [];
+}
+
+export function restoreNativeRecycleBinItem(id: string): NativeResult {
+  return parseResult(window.FSNativeBridge?.restoreFromRecycleBin?.(id));
+}
+
+export function deleteNativeRecycleBinItem(id: string): NativeResult {
+  return parseResult(window.FSNativeBridge?.deleteRecycleBinItem?.(id));
+}
+
+export function emptyNativeRecycleBin(): NativeResult {
+  return parseResult(window.FSNativeBridge?.emptyRecycleBin?.());
+}
+
+export function purgeExpiredNativeRecycleBin(): number {
+  const res = parseResult(window.FSNativeBridge?.purgeExpiredRecycleBin?.());
+  return typeof res.purged === 'number' ? res.purged : 0;
+}
+
+export const RECYCLE_BIN_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+
 export function entryToFileNode(
   entry: NativeDirEntry,
   parentId: string | null,
@@ -249,5 +405,8 @@ export function entryToFileNode(
     createdAt: Number(entry.modifiedAt) || Date.now(),
     modifiedAt: Number(entry.modifiedAt) || Date.now(),
     nativePath: normPath,
+    itemCount: typeof entry.itemCount === 'number' ? entry.itemCount : undefined,
+    visibleItemCount:
+      typeof entry.visibleItemCount === 'number' ? entry.visibleItemCount : undefined,
   };
 }

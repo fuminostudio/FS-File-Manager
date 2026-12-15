@@ -1,24 +1,19 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
-  ArrowUpDown,
   ClipboardCopy,
   ClipboardPaste,
   Columns2,
   Edit3,
-  Eye,
-  EyeOff,
   FolderInput,
   FolderPlus,
-  LayoutGrid,
-  List,
   Menu,
   RotateCcw,
   Scissors,
   Search,
   ShieldAlert,
+  SlidersHorizontal,
   Trash2,
-  Upload,
   X,
 } from 'lucide-react';
 import {
@@ -26,9 +21,12 @@ import {
   ClipboardState,
   FileCategory,
   FileNode,
+  ItemSize,
   NavSection,
+  SortDir,
   SortKey,
   StorageVolumeId,
+  ViewMode,
 } from './types/fs';
 import { createSeedNodes, VOLUMES } from './data/seedData';
 import {
@@ -58,6 +56,9 @@ import { HomeDashboard } from './components/HomeDashboard';
 import { ExplorerPane, PaneContext } from './components/ExplorerPane';
 import { StorageAnalyzer } from './components/StorageAnalyzer';
 import { PreviewModal } from './components/PreviewModal';
+import { ViewOptionsModal } from './components/ViewOptionsModal';
+import { AppsViewer } from './components/AppsViewer';
+import { ToolId, ToolsHub } from './components/ToolsHub';
 import {
   ConfirmModal,
   CreateModal,
@@ -71,16 +72,24 @@ import {
   createNativeFile,
   createNativeFolder,
   deleteNativeItem,
+  deleteNativeRecycleBinItem,
+  emptyNativeRecycleBin,
   entryToFileNode,
   getNativeStorageRoots,
+  installNativeApk,
   isNativeAndroidEnv,
   isNativeFsAvailable,
   listNativeDirectory,
+  listNativeRecycleBin,
   moveNativeItem,
+  moveNativeToRecycleBin,
   nativeNodeId,
   openNativeFileExternally,
+  purgeExpiredNativeRecycleBin,
   readNativeFileBlob,
+  RECYCLE_BIN_RETENTION_MS,
   renameNativeItem,
+  restoreNativeRecycleBinItem,
   scanNativeCategory,
   writeNativeFileBlob,
   writeNativeTextFile,
@@ -92,10 +101,16 @@ type StoragePermissionStatus = 'undecided' | 'granted' | 'denied';
 
 function loadInitialNodes(): FileNode[] {
   const saved = loadNodes();
+  const now = Date.now();
+  const pruneExpired = (list: FileNode[]) =>
+    list.filter(
+      (n) => !n.trashed || !n.trashedAt || now - n.trashedAt <= RECYCLE_BIN_RETENTION_MS
+    );
   if (!saved) return createSeedNodes();
-  const hasAndroid = saved.some((n) => n.id === 'f-android');
-  if (!hasAndroid) return saved;
-  const existingIds = new Set(saved.map((n) => n.id));
+  const pruned = pruneExpired(saved);
+  const hasAndroid = pruned.some((n) => n.id === 'f-android');
+  if (!hasAndroid) return pruned;
+  const existingIds = new Set(pruned.map((n) => n.id));
   const seed = createSeedNodes();
   const missingAndroidDirs = seed.filter(
     (n) =>
@@ -103,7 +118,7 @@ function loadInitialNodes(): FileNode[] {
         n.id
       ) && !existingIds.has(n.id)
   );
-  return missingAndroidDirs.length > 0 ? [...saved, ...missingAndroidDirs] : saved;
+  return missingAndroidDirs.length > 0 ? [...pruned, ...missingAndroidDirs] : pruned;
 }
 
 function loadPermissionStatus(): StoragePermissionStatus {
@@ -229,13 +244,27 @@ export default function App() {
     title: string;
     description: string;
     confirmLabel: string;
-    action: () => void;
+    showRecycleCheckbox?: boolean;
+    action: (moveToRecycle: boolean) => void;
   }>({ open: false, title: '', description: '', confirmLabel: 'Delete', action: () => {} });
+  const [recycleChecked, setRecycleChecked] = useState(true);
+  const [viewOptionsOpen, setViewOptionsOpen] = useState(false);
+  const [activeToolId, setActiveToolId] = useState<ToolId>('image');
+  const [loadedFolderIds, setLoadedFolderIds] = useState<Set<string>>(() => new Set());
+  const [splashPhase, setSplashPhase] = useState<'visible' | 'fading' | 'done'>('visible');
 
-  // Hidden file/folder upload inputs
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  // Hidden folder picker input (used by Sidebar "Open Local Folder")
   const folderInputRef = useRef<HTMLInputElement>(null);
-  const uploadTargetRef = useRef<string>('root-internal');
+
+  // Brief cold-boot splash screen fade-out
+  useEffect(() => {
+    const t1 = window.setTimeout(() => setSplashPhase('fading'), 650);
+    const t2 = window.setTimeout(() => setSplashPhase('done'), 1050);
+    return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+    };
+  }, []);
 
   // Toast feedback
   const [toast, setToast] = useState<ToastMessage | null>(null);
@@ -278,10 +307,43 @@ export default function App() {
         }
         return Array.from(byId.values());
       });
+      setLoadedFolderIds((prev) => {
+        if (prev.has(parentId)) return prev;
+        const next = new Set(prev);
+        next.add(parentId);
+        return next;
+      });
       return true;
     },
     [showToast]
   );
+
+  // Sync native Android Recycle Bin items (auto-purging items older than 30 days)
+  const loadNativeRecycleBinItems = useCallback(() => {
+    if (!isNativeFsAvailable()) return;
+    purgeExpiredNativeRecycleBin();
+    const entries = listNativeRecycleBin();
+    const mapped: FileNode[] = entries.map((e) => {
+      const mimeType = e.isDirectory ? 'inode/directory' : inferMimeType(e.name);
+      return {
+        id: `recycle:${e.id}`,
+        recycleBinId: e.id,
+        name: e.name,
+        kind: e.isDirectory ? 'folder' : 'file',
+        parentId: null,
+        originalPath: e.originalPath,
+        volumeId: 'internal',
+        size: Number(e.size) || 0,
+        mimeType,
+        category: e.isDirectory ? undefined : detectCategory(e.name, mimeType),
+        createdAt: Number(e.trashedAt) || Date.now(),
+        modifiedAt: Number(e.trashedAt) || Date.now(),
+        trashed: true,
+        trashedAt: Number(e.trashedAt) || Date.now(),
+      };
+    });
+    setNodes((prev) => [...prev.filter((n) => !n.recycleBinId), ...mapped]);
+  }, []);
 
   // Initialize real Android storage roots once permission is granted
   const bootstrapNativeStorage = useCallback(() => {
@@ -314,12 +376,14 @@ export default function App() {
     }
 
     setNodes(initialEntries);
+    setLoadedFolderIds(new Set(roots.map((r) => r.rootId)));
     setPrimaryHistory({ stack: [roots[0].rootId], index: 0 });
     setSecondaryHistory({
       stack: [roots[1]?.rootId || roots[0].rootId],
       index: 0,
     });
-  }, []);
+    loadNativeRecycleBinItems();
+  }, [loadNativeRecycleBinItems]);
 
   // Apply native Android safe-area class and sync native storage permission status
   useEffect(() => {
@@ -617,25 +681,136 @@ export default function App() {
           return Array.from(byId.values());
         });
       }
+    } else if (section === 'trash' && isNativeMode) {
+      loadNativeRecycleBinItems();
     }
   };
 
   const handleToggleDualPane = () => {
     setSettings((prev) => {
       const nextDual = !prev.dualPane;
-      if (nextDual && (activeSection === 'home' || activeSection === 'analyzer')) {
+      if (nextDual && ['home', 'analyzer', 'apps', 'tools'].includes(activeSection)) {
         setActiveSection('internal');
       }
       return { ...prev, dualPane: nextDual };
     });
   };
 
-  const handleSortChange = (key: SortKey) => {
+  const getEffectivePrefs = useCallback(
+    (scopeKey: string) => {
+      const pref = settings.folderSorts?.[scopeKey];
+      return {
+        sortKey: pref?.sortKey || settings.sortKey,
+        sortDir: pref?.sortDir || settings.sortDir,
+        viewMode: pref?.viewMode || settings.viewMode,
+        itemSize: pref?.itemSize || settings.itemSize || 'md',
+      };
+    },
+    [settings.folderSorts, settings.sortKey, settings.sortDir, settings.viewMode, settings.itemSize]
+  );
+
+  const primaryScopeKey =
+    activeSection === 'internal' || activeSection === 'sdcard'
+      ? primaryFolderId
+      : activeSection === 'downloads'
+        ? nativeInternalRootPath
+          ? nativeNodeId(`${nativeInternalRootPath}/Download`)
+          : 'f-download'
+        : activeSection;
+  const secondaryScopeKey = secondaryFolderId;
+  const activeScopeKey =
+    settings.dualPane && activePane === 'secondary' ? secondaryScopeKey : primaryScopeKey;
+  const activePrefs = getEffectivePrefs(activeScopeKey);
+  const primaryPrefs = getEffectivePrefs(primaryScopeKey);
+  const secondaryPrefs = getEffectivePrefs(secondaryScopeKey);
+
+  const updateFolderPref = (
+    patch: Partial<{ sortKey: SortKey; sortDir: SortDir; viewMode: ViewMode; itemSize: ItemSize }>,
+    scopeKey = activeScopeKey
+  ) => {
+    setSettings((prev) => {
+      const existing = prev.folderSorts?.[scopeKey];
+      return {
+        ...prev,
+        folderSorts: {
+          ...(prev.folderSorts || {}),
+          [scopeKey]: {
+            sortKey: patch.sortKey ?? existing?.sortKey ?? prev.sortKey,
+            sortDir: patch.sortDir ?? existing?.sortDir ?? prev.sortDir,
+            viewMode: patch.viewMode ?? existing?.viewMode ?? prev.viewMode,
+            itemSize: patch.itemSize ?? existing?.itemSize ?? prev.itemSize ?? 'md',
+          },
+        },
+      };
+    });
+  };
+
+  const handleApplyViewToAll = () => {
     setSettings((prev) => ({
       ...prev,
-      sortKey: key,
-      sortDir: prev.sortKey === key && prev.sortDir === 'asc' ? 'desc' : 'asc',
+      viewMode: activePrefs.viewMode,
+      itemSize: activePrefs.itemSize,
+      sortKey: activePrefs.sortKey,
+      sortDir: activePrefs.sortDir,
+      folderSorts: {},
     }));
+    showToast('Applied view & sort settings to all folders');
+  };
+
+  const handleSortChange = (key: SortKey, scopeKey = activeScopeKey) => {
+    const current = getEffectivePrefs(scopeKey);
+    const nextDir = current.sortKey === key && current.sortDir === 'asc' ? 'desc' : 'asc';
+    updateFolderPref({ sortKey: key, sortDir: nextDir }, scopeKey);
+  };
+
+  const activeFolderLabel = (() => {
+    if (settings.dualPane && activePane === 'secondary') {
+      return nodesById[secondaryFolderId]?.name || 'SD Card';
+    }
+    if (activeSection === 'internal' || activeSection === 'sdcard') {
+      return nodesById[primaryFolderId]?.name || 'this folder';
+    }
+    return getSectionContext(activeSection, primaryFolderId, nodesById, nativeInternalRootPath).title;
+  })();
+
+  const handleSaveConvertedFile = async (fileName: string, blob: Blob) => {
+    if (isNativeMode && nativeInternalRootPath) {
+      const dlDir = `${nativeInternalRootPath}/Download`;
+      const res = await writeNativeFileBlob(dlDir, fileName, blob);
+      if (res.ok) {
+        loadNativeFolder(dlDir, 'internal');
+        showToast(`Saved "${fileName}" to Download`);
+      } else {
+        showToast(res.error || 'Could not save file');
+      }
+      return;
+    }
+    const targetParent = nodesById['f-download'] ? 'f-download' : 'root-internal';
+    const existingNames = new Set(
+      nodes.filter((n) => !n.trashed && n.parentId === targetParent).map((n) => n.name)
+    );
+    const uniqueName = resolveUniqueName(fileName, existingNames, false);
+    const id = createNodeId('conv');
+    await putBlob(id, blob);
+    const now = Date.now();
+    const mimeType = blob.type || inferMimeType(uniqueName);
+    setNodes((prev) => [
+      ...prev,
+      {
+        id,
+        name: uniqueName,
+        kind: 'file',
+        parentId: targetParent,
+        volumeId: 'internal',
+        size: blob.size,
+        mimeType,
+        category: detectCategory(uniqueName, mimeType),
+        createdAt: now,
+        modifiedAt: now,
+        hasBlob: true,
+      },
+    ]);
+    showToast(`Saved "${uniqueName}" to Downloads`);
   };
 
   // File Creation
@@ -1340,14 +1515,34 @@ export default function App() {
     showToast(`Downloaded "${node.name}"`);
   };
 
-  // Move to Recycle Bin (soft delete on web; confirm real delete on Android)
-  const handleTrashNodes = (ids: string[]) => {
-    const safeIds = ids.filter((id) => nodesById[id]?.parentId !== null);
-    if (safeIds.length === 0) return;
+  // Move items to Recycle Bin (30-day retention) on web or native Android
+  const executeMoveToRecycleBin = (safeIds: string[]) => {
     if (isNativeMode) {
-      requestPermanentDelete(safeIds);
+      let moved = 0;
+      const parentsToRefresh = new Set<string>();
+      for (const id of safeIds) {
+        const target = nodesById[id];
+        if (!target?.nativePath) continue;
+        const res = moveNativeToRecycleBin(target.nativePath);
+        if (res.ok) {
+          moved++;
+          const parentPath = target.parentId ? nodesById[target.parentId]?.nativePath : null;
+          if (parentPath) parentsToRefresh.add(parentPath);
+        } else if (res.error) {
+          showToast(res.error);
+        }
+      }
+      for (const p of parentsToRefresh) loadNativeFolder(p, 'internal');
+      loadNativeRecycleBinItems();
+      setSelectedIds(new Set());
+      if (moved > 0) {
+        showToast(
+          `Moved ${moved} ${moved === 1 ? 'item' : 'items'} to Recycle Bin (kept 30 days)`
+        );
+      }
       return;
     }
+
     const subtree = collectSubtreeIds(safeIds);
     const now = Date.now();
     setNodes((prev) =>
@@ -1362,11 +1557,46 @@ export default function App() {
       })
     );
     setSelectedIds(new Set());
-    showToast(`Moved ${safeIds.length} ${safeIds.length === 1 ? 'item' : 'items'} to Recycle Bin`);
+    showToast(
+      `Moved ${safeIds.length} ${safeIds.length === 1 ? 'item' : 'items'} to Recycle Bin (kept 30 days)`
+    );
+  };
+
+  // Delete action always opens confirm popup with "Move to Recycle Bin (keep for 30 days)" checkbox
+  const handleTrashNodes = (ids: string[]) => {
+    const safeIds = ids.filter((id) => nodesById[id]?.parentId !== null);
+    if (safeIds.length === 0) return;
+    setRecycleChecked(true);
+    setConfirmModal({
+      open: true,
+      title: `Delete ${safeIds.length} ${safeIds.length === 1 ? 'item' : 'items'}?`,
+      description: 'Choose whether to move selected items to the Recycle Bin or delete them permanently.',
+      confirmLabel: 'Delete Permanently',
+      showRecycleCheckbox: true,
+      action: (moveToRecycle) => {
+        if (moveToRecycle) executeMoveToRecycleBin(safeIds);
+        else executePermanentDelete(safeIds);
+      },
+    });
   };
 
   // Restore from Recycle Bin
   const handleRestoreNodes = (ids: string[]) => {
+    if (isNativeMode) {
+      let restored = 0;
+      for (const id of ids) {
+        const target = nodesById[id];
+        if (!target?.recycleBinId) continue;
+        const res = restoreNativeRecycleBinItem(target.recycleBinId);
+        if (res.ok) restored++;
+        else if (res.error) showToast(res.error);
+      }
+      loadNativeRecycleBinItems();
+      setSelectedIds(new Set());
+      if (restored > 0) showToast(`Restored ${restored} ${restored === 1 ? 'item' : 'items'}`);
+      return;
+    }
+
     const subtree = collectSubtreeIds(ids);
     setNodes((prev) =>
       prev.map((n) => {
@@ -1395,10 +1625,22 @@ export default function App() {
   const executePermanentDelete = async (ids: string[]) => {
     if (isNativeMode) {
       let deletedCount = 0;
+      let binChanged = false;
       const parentsToRefresh = new Set<string>();
       for (const id of ids) {
         const target = nodesById[id];
-        if (!target?.nativePath) continue;
+        if (!target) continue;
+        if (target.recycleBinId) {
+          const res = deleteNativeRecycleBinItem(target.recycleBinId);
+          if (res.ok) {
+            deletedCount++;
+            binChanged = true;
+          } else if (res.error) {
+            showToast(res.error);
+          }
+          continue;
+        }
+        if (!target.nativePath) continue;
         const res = deleteNativeItem(target.nativePath);
         if (res.ok) {
           deletedCount++;
@@ -1411,9 +1653,10 @@ export default function App() {
       for (const p of parentsToRefresh) {
         loadNativeFolder(p, 'internal');
       }
+      if (binChanged) loadNativeRecycleBinItems();
       setSelectedIds(new Set());
       if (deletedCount > 0) {
-        showToast(`Deleted ${deletedCount} ${deletedCount === 1 ? 'item' : 'items'}`);
+        showToast(`Deleted ${deletedCount} ${deletedCount === 1 ? 'item' : 'items'} permanently`);
       }
       return;
     }
@@ -1433,6 +1676,7 @@ export default function App() {
       title: `Delete ${ids.length} ${ids.length === 1 ? 'item' : 'items'} permanently?`,
       description: 'This action cannot be undone and will remove the files from storage.',
       confirmLabel: 'Delete Permanently',
+      showRecycleCheckbox: false,
       action: () => executePermanentDelete(ids),
     });
   };
@@ -1445,20 +1689,39 @@ export default function App() {
       title: 'Empty Recycle Bin?',
       description: `All ${trashedIds.length} items in the Recycle Bin will be permanently deleted.`,
       confirmLabel: 'Empty Bin',
-      action: () => executePermanentDelete(trashedIds),
+      showRecycleCheckbox: false,
+      action: () => {
+        if (isNativeMode) {
+          emptyNativeRecycleBin();
+          loadNativeRecycleBinItems();
+          setSelectedIds(new Set());
+          showToast('Recycle Bin emptied');
+        } else {
+          executePermanentDelete(trashedIds);
+        }
+      },
     });
   };
 
-  // Open node (navigate folder or open preview)
+  // Open node (navigate folder, prompt APK install on Android, or open preview)
   const handleOpenNode = (node: FileNode, visibleFiles: FileNode[], pane: 'primary' | 'secondary' = 'primary') => {
     if (node.kind === 'folder') {
       navigateToFolder(node.id, pane);
-    } else {
-      setPreviewState({
-        nodeId: node.id,
-        galleryIds: visibleFiles.map((f) => f.id),
-      });
+      return;
     }
+    if (getExtension(node.name) === 'apk' && node.nativePath) {
+      const res = installNativeApk(node.nativePath);
+      if (!res.ok) {
+        showToast(res.error || 'Could not launch APK installer');
+      } else if (res.needsPermission) {
+        showToast('Allow "Install unknown apps" for FS File Manager, then tap again');
+      }
+      return;
+    }
+    setPreviewState({
+      nodeId: node.id,
+      galleryIds: visibleFiles.map((f) => f.id),
+    });
   };
 
   // Keyboard shortcuts
@@ -1517,6 +1780,10 @@ export default function App() {
       setConfirmModal((prev) => ({ ...prev, open: false }));
       return true;
     }
+    if (viewOptionsOpen) {
+      setViewOptionsOpen(false);
+      return true;
+    }
     if (mobileMenuOpen) {
       setMobileMenuOpen(false);
       return true;
@@ -1572,21 +1839,21 @@ export default function App() {
     ? previewState.galleryIds.map((id) => nodesById[id]).filter(Boolean)
     : [];
 
-  const isExplorerView = activeSection !== 'home' && activeSection !== 'analyzer';
+  const isExplorerView = !['home', 'analyzer', 'apps', 'tools'].includes(activeSection);
+  const apkNodes = useMemo(
+    () =>
+      nodes.filter(
+        (n) =>
+          !n.trashed &&
+          n.kind === 'file' &&
+          (n.category === 'apks' || getExtension(n.name) === 'apk')
+      ),
+    [nodes]
+  );
 
   return (
     <div className="h-screen w-screen overflow-hidden flex bg-[#F4F6F9] dark:bg-[#0E1117] text-slate-900 dark:text-slate-100">
-      {/* Hidden real file & folder pickers */}
-      <input
-        ref={fileInputRef}
-        type="file"
-        multiple
-        className="hidden"
-        onChange={(e) => {
-          if (e.target.files) handleImportFiles(e.target.files, uploadTargetRef.current);
-          e.target.value = '';
-        }}
-      />
+      {/* Hidden local folder picker */}
       <input
         ref={folderInputRef}
         type="file"
@@ -1606,6 +1873,10 @@ export default function App() {
         theme={settings.theme}
         onToggleTheme={() =>
           setSettings((prev) => ({ ...prev, theme: prev.theme === 'dark' ? 'light' : 'dark' }))
+        }
+        showHidden={settings.showHidden}
+        onToggleShowHidden={() =>
+          setSettings((prev) => ({ ...prev, showHidden: !prev.showHidden }))
         }
         onOpenLocalFolder={handleOpenLocalFolder}
         onOpenPermissions={() => setPermissionOpen(true)}
@@ -1647,7 +1918,11 @@ export default function App() {
                     ? 'FS File Manager'
                     : activeSection === 'analyzer'
                       ? 'Storage Analyzer'
-                      : getSectionContext(activeSection, primaryFolderId, nodesById).title}
+                      : activeSection === 'apps'
+                        ? 'Apps'
+                        : activeSection === 'tools'
+                          ? 'Tools'
+                          : getSectionContext(activeSection, primaryFolderId, nodesById).title}
                 </h1>
               )}
             </div>
@@ -1663,7 +1938,7 @@ export default function App() {
                     setSearchQuery(e.target.value);
                     if (
                       e.target.value.trim() &&
-                      (activeSection === 'home' || activeSection === 'analyzer')
+                      ['home', 'analyzer', 'apps', 'tools'].includes(activeSection)
                     ) {
                       setActiveSection('internal');
                     }
@@ -1685,20 +1960,11 @@ export default function App() {
               {isExplorerView && (
                 <>
                   <button
-                    onClick={() =>
-                      setSettings((prev) => ({
-                        ...prev,
-                        viewMode: prev.viewMode === 'list' ? 'grid' : 'list',
-                      }))
-                    }
-                    title={settings.viewMode === 'list' ? 'Switch to grid view' : 'Switch to list view'}
+                    onClick={() => setViewOptionsOpen(true)}
+                    title="View and sort options"
                     className="p-2 rounded-full text-white/90 hover:bg-white/15 shrink-0"
                   >
-                    {settings.viewMode === 'list' ? (
-                      <LayoutGrid className="w-[18px] h-[18px]" />
-                    ) : (
-                      <List className="w-[18px] h-[18px]" />
-                    )}
+                    <SlidersHorizontal className="w-[18px] h-[18px]" />
                   </button>
 
                   <button
@@ -1748,7 +2014,11 @@ export default function App() {
                 <span>
                   {activeSection === 'analyzer'
                     ? 'Storage Analyzer'
-                    : getSectionContext(activeSection, primaryFolderId, nodesById).title}
+                    : activeSection === 'apps'
+                      ? 'Apps'
+                      : activeSection === 'tools'
+                        ? 'Tools'
+                        : getSectionContext(activeSection, primaryFolderId, nodesById).title}
                 </span>
                 <button
                   onClick={() => handleSelectSection('home')}
@@ -1801,14 +2071,10 @@ export default function App() {
                   })
                 }
                 onToggleStar={handleToggleStar}
-                onTriggerUpload={() => {
-                  uploadTargetRef.current = 'root-internal';
-                  fileInputRef.current?.click();
+                onOpenTool={(tool) => {
+                  setActiveToolId(tool);
+                  setActiveSection('tools');
                 }}
-                onTriggerNewFolder={() =>
-                  setCreateModal({ open: true, mode: 'folder', parentId: 'root-internal' })
-                }
-                onOpenLocalFolder={handleOpenLocalFolder}
               />
             </div>
           ) : activeSection === 'analyzer' ? (
@@ -1821,6 +2087,29 @@ export default function App() {
                 }
                 onOpenFolder={(fid) => navigateToFolder(fid, 'primary')}
                 onTrashNodes={handleTrashNodes}
+              />
+            </div>
+          ) : activeSection === 'apps' ? (
+            <div className="flex-1 overflow-y-auto explorer-scroll">
+              <AppsViewer
+                apkNodes={apkNodes}
+                onPreviewNode={(file) =>
+                  setPreviewState({ nodeId: file.id, galleryIds: apkNodes.map((a) => a.id) })
+                }
+                onNotify={showToast}
+              />
+            </div>
+          ) : activeSection === 'tools' ? (
+            <div className="flex-1 overflow-y-auto explorer-scroll">
+              <ToolsHub
+                key={activeToolId}
+                initialTool={activeToolId}
+                nodes={nodes}
+                nodesById={nodesById}
+                onSaveConvertedFile={handleSaveConvertedFile}
+                onOpenFolder={(fid) => navigateToFolder(fid, 'primary')}
+                onDeleteNodes={handleTrashNodes}
+                onNotify={showToast}
               />
             </div>
           ) : (
@@ -1836,9 +2125,11 @@ export default function App() {
                 context={getSectionContext(activeSection, primaryFolderId, nodesById, nativeInternalRootPath)}
                 allNodes={nodes}
                 nodesById={nodesById}
-                viewMode={settings.viewMode}
-                sortKey={settings.sortKey}
-                sortDir={settings.sortDir}
+                loadedFolderIds={loadedFolderIds}
+                viewMode={primaryPrefs.viewMode}
+                itemSize={primaryPrefs.itemSize}
+                sortKey={primaryPrefs.sortKey}
+                sortDir={primaryPrefs.sortDir}
                 showHidden={settings.showHidden}
                 selectedIds={selectedIds}
                 cutIds={cutIdSet}
@@ -1878,14 +2169,14 @@ export default function App() {
                 onEmptyTrash={requestEmptyTrash}
                 onMoveDrop={moveNodesToFolder}
                 onExternalFilesDrop={handleImportFiles}
-                onTriggerUpload={(tid) => {
-                  uploadTargetRef.current = tid;
-                  fileInputRef.current?.click();
-                }}
                 onTriggerNewFolder={(tid) =>
                   setCreateModal({ open: true, mode: 'folder', parentId: tid })
                 }
-                onSortChange={handleSortChange}
+                onSortChange={(k) => handleSortChange(k, primaryScopeKey)}
+                onOpenViewOptions={() => {
+                  setActivePane('primary');
+                  setViewOptionsOpen(true);
+                }}
                 searchQuery={searchQuery}
                 onSearchChange={setSearchQuery}
                 compact={settings.dualPane}
@@ -1903,9 +2194,11 @@ export default function App() {
                   }}
                   allNodes={nodes}
                   nodesById={nodesById}
-                  viewMode={settings.viewMode}
-                  sortKey={settings.sortKey}
-                  sortDir={settings.sortDir}
+                  loadedFolderIds={loadedFolderIds}
+                  viewMode={secondaryPrefs.viewMode}
+                  itemSize={secondaryPrefs.itemSize}
+                  sortKey={secondaryPrefs.sortKey}
+                  sortDir={secondaryPrefs.sortDir}
                   showHidden={settings.showHidden}
                   selectedIds={selectedIds}
                   cutIds={cutIdSet}
@@ -1945,14 +2238,14 @@ export default function App() {
                   onEmptyTrash={requestEmptyTrash}
                   onMoveDrop={moveNodesToFolder}
                   onExternalFilesDrop={handleImportFiles}
-                  onTriggerUpload={(tid) => {
-                    uploadTargetRef.current = tid;
-                    fileInputRef.current?.click();
-                  }}
                   onTriggerNewFolder={(tid) =>
                     setCreateModal({ open: true, mode: 'folder', parentId: tid })
                   }
-                  onSortChange={handleSortChange}
+                  onSortChange={(k) => handleSortChange(k, secondaryScopeKey)}
+                  onOpenViewOptions={() => {
+                    setActivePane('secondary');
+                    setViewOptionsOpen(true);
+                  }}
                   searchQuery=""
                   compact
                   onClosePane={() => setSettings((prev) => ({ ...prev, dualPane: false }))}
@@ -2073,78 +2366,21 @@ export default function App() {
                       onClick={() =>
                         setCreateModal({ open: true, mode: 'folder', parentId: activeTargetFolderId })
                       }
-                      className="flex flex-col items-center justify-center gap-0.5 px-3 sm:px-5 py-1 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium"
+                      className="flex flex-col items-center justify-center gap-0.5 px-5 py-1 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium"
                     >
                       <FolderPlus className="w-[19px] h-[19px] text-amber-500" />
-                      <span>New</span>
+                      <span>New Folder</span>
                     </button>
                     <button
-                      onClick={() => {
-                        uploadTargetRef.current = activeTargetFolderId;
-                        fileInputRef.current?.click();
-                      }}
-                      className="flex flex-col items-center justify-center gap-0.5 px-3 sm:px-5 py-1 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium"
+                      onClick={() => setViewOptionsOpen(true)}
+                      className="flex flex-col items-center justify-center gap-0.5 px-5 py-1 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium"
                     >
-                      <Upload className="w-[19px] h-[19px] text-[#1D6FD8] dark:text-blue-400" />
-                      <span>Upload</span>
-                    </button>
-                    <button
-                      onClick={() => {
-                        const order: SortKey[] = ['name', 'size', 'modifiedAt', 'type'];
-                        const next = order[(order.indexOf(settings.sortKey) + 1) % order.length];
-                        setSettings((prev) => ({ ...prev, sortKey: next, sortDir: 'asc' }));
-                        showToast(
-                          `Sorted by ${
-                            next === 'modifiedAt' ? 'Date' : next.charAt(0).toUpperCase() + next.slice(1)
-                          }`
-                        );
-                      }}
-                      className="flex flex-col items-center justify-center gap-0.5 px-3 sm:px-5 py-1 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium"
-                    >
-                      <ArrowUpDown className="w-[19px] h-[19px]" />
-                      <span>
-                        Sort:{' '}
-                        {settings.sortKey === 'modifiedAt'
-                          ? 'Date'
-                          : settings.sortKey.charAt(0).toUpperCase() + settings.sortKey.slice(1)}
-                      </span>
-                    </button>
-                    <button
-                      onClick={() =>
-                        setSettings((prev) => ({
-                          ...prev,
-                          viewMode: prev.viewMode === 'list' ? 'grid' : 'list',
-                        }))
-                      }
-                      className="flex flex-col items-center justify-center gap-0.5 px-3 sm:px-5 py-1 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium"
-                    >
-                      {settings.viewMode === 'list' ? (
-                        <LayoutGrid className="w-[19px] h-[19px]" />
-                      ) : (
-                        <List className="w-[19px] h-[19px]" />
-                      )}
-                      <span>{settings.viewMode === 'list' ? 'Grid' : 'List'}</span>
-                    </button>
-                    <button
-                      onClick={() =>
-                        setSettings((prev) => ({ ...prev, showHidden: !prev.showHidden }))
-                      }
-                      className={`flex flex-col items-center justify-center gap-0.5 px-3 sm:px-5 py-1 rounded-lg text-[11px] font-medium ${
-                        settings.showHidden
-                          ? 'text-[#1D6FD8] dark:text-blue-400 bg-blue-50 dark:bg-blue-500/15'
-                          : 'text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
-                      }`}
-                    >
-                      {settings.showHidden ? (
-                        <Eye className="w-[19px] h-[19px]" />
-                      ) : (
-                        <EyeOff className="w-[19px] h-[19px]" />
-                      )}
-                      <span>Hidden</span>
+                      <SlidersHorizontal className="w-[19px] h-[19px] text-[#1D6FD8] dark:text-blue-400" />
+                      <span>View &amp; Sort</span>
                     </button>
                     <button
                       onClick={handleToggleDualPane}
-                      className={`hidden md:flex flex-col items-center justify-center gap-0.5 px-3 sm:px-5 py-1 rounded-lg text-[11px] font-medium ${
+                      className={`hidden md:flex flex-col items-center justify-center gap-0.5 px-5 py-1 rounded-lg text-[11px] font-medium ${
                         settings.dualPane
                           ? 'text-[#1D6FD8] dark:text-blue-400 bg-blue-50 dark:bg-blue-500/15'
                           : 'text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
@@ -2183,6 +2419,7 @@ export default function App() {
         onDownload={handleDownload}
         onExtractZip={handleExtractZip}
         onOpenProperties={(n) => setPropertiesNodeId(n.id)}
+        onNotify={showToast}
       />
 
       {/* Create Folder / File Modal */}
@@ -2229,8 +2466,11 @@ export default function App() {
         title={confirmModal.title}
         description={confirmModal.description}
         confirmLabel={confirmModal.confirmLabel}
+        showRecycleCheckbox={confirmModal.showRecycleCheckbox}
+        recycleChecked={recycleChecked}
+        onRecycleCheckedChange={setRecycleChecked}
         onClose={() => setConfirmModal((prev) => ({ ...prev, open: false }))}
-        onConfirm={confirmModal.action}
+        onConfirm={() => confirmModal.action(recycleChecked)}
       />
 
       {/* Storage Access Permission Modal */}
@@ -2280,6 +2520,38 @@ export default function App() {
         }}
         onClose={() => setPermissionOpen(false)}
       />
+
+      {/* View & Sort Options Pop-up */}
+      <ViewOptionsModal
+        open={viewOptionsOpen}
+        folderLabel={activeFolderLabel}
+        viewMode={activePrefs.viewMode}
+        itemSize={activePrefs.itemSize}
+        sortKey={activePrefs.sortKey}
+        sortDir={activePrefs.sortDir}
+        onClose={() => setViewOptionsOpen(false)}
+        onChangeViewMode={(mode) => updateFolderPref({ viewMode: mode })}
+        onChangeItemSize={(size) => updateFolderPref({ itemSize: size })}
+        onChangeSortKey={(key) => updateFolderPref({ sortKey: key })}
+        onChangeSortDir={(dir) => updateFolderPref({ sortDir: dir })}
+        onApplyToAll={handleApplyViewToAll}
+      />
+
+      {/* Cold-Boot Splash Screen */}
+      {splashPhase !== 'done' && (
+        <div
+          aria-hidden="true"
+          className={`fixed inset-0 z-[100] bg-[#1D6FD8] flex flex-col items-center justify-center transition-opacity duration-300 ${
+            splashPhase === 'fading' ? 'opacity-0 pointer-events-none' : 'opacity-100'
+          }`}
+        >
+          <img
+            src="/assets/splash-screen.jpg"
+            alt=""
+            className="w-full h-full object-cover"
+          />
+        </div>
+      )}
     </div>
   );
 }
