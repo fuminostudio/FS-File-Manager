@@ -99,6 +99,9 @@ interface ExplorerPaneProps {
   pinnedFolderIds?: Set<string>;
   onTogglePinFolder?: (node: FileNode) => void;
   onShare?: (ids: string[]) => void;
+  onDragStateChange?: (dragIds: string[] | null) => void;
+  onTouchTabHover?: (tabKey: string | null) => void;
+  onTouchTabDrop?: (dragIds: string[], tabKey: string) => void;
   searchQuery: string;
   onSearchChange?: (q: string) => void;
   compact?: boolean;
@@ -155,6 +158,9 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
   pinnedFolderIds,
   onTogglePinFolder,
   onShare,
+  onDragStateChange,
+  onTouchTabHover,
+  onTouchTabDrop,
   searchQuery,
   onSearchChange,
   compact = false,
@@ -199,6 +205,8 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
     dragging: boolean;
     dragIds: string[];
     lastTargetId: string | null;
+    lastPaneTargetId: string | null;
+    lastTabKey: string | null;
   } | null>(null);
 
   const effectiveQuery = (onSearchChange ? searchQuery : paneSearch).trim().toLowerCase();
@@ -423,6 +431,8 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
       dragging: false,
       dragIds: [] as string[],
       lastTargetId: null as string | null,
+      lastPaneTargetId: null as string | null,
+      lastTabKey: null as string | null,
     };
 
     state.timer = window.setTimeout(() => {
@@ -480,6 +490,7 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
       );
       if (distFromOrigin > 18) {
         st.dragging = true;
+        onDragStateChange?.(st.dragIds);
         try {
           navigator.vibrate?.(12);
         } catch {
@@ -501,11 +512,46 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
     });
 
     const el = document.elementFromPoint(touch.clientX, touch.clientY);
+    const tabEl = el?.closest?.('[data-tab-drop-key]') as HTMLElement | null;
+    const tabKey = tabEl?.getAttribute('data-tab-drop-key') || null;
+    if (tabKey) {
+      if (st.lastTabKey !== tabKey) {
+        st.lastTabKey = tabKey;
+        onTouchTabHover?.(tabKey);
+      }
+      st.lastTargetId = null;
+      st.lastPaneTargetId = null;
+      setDropTargetFolderId(null);
+      setIsPaneDragOver(false);
+      return;
+    }
+    if (st.lastTabKey !== null) {
+      st.lastTabKey = null;
+      onTouchTabHover?.(null);
+    }
+
     const folderEl = el?.closest?.('[data-drop-folder-id]') as HTMLElement | null;
     const targetId = folderEl?.getAttribute('data-drop-folder-id') || null;
     const validTarget = targetId && !st.dragIds.includes(targetId) ? targetId : null;
     st.lastTargetId = validTarget;
     setDropTargetFolderId(validTarget);
+
+    if (!validTarget) {
+      const paneEl = el?.closest?.('[data-drop-pane-folder-id]') as HTMLElement | null;
+      const paneFolderId = paneEl?.getAttribute('data-drop-pane-folder-id') || null;
+      const allAlreadyHere =
+        paneFolderId !== null &&
+        st.dragIds.every((id) => nodesById[id]?.parentId === paneFolderId);
+      const validPaneTarget =
+        paneFolderId && !st.dragIds.includes(paneFolderId) && !allAlreadyHere
+          ? paneFolderId
+          : null;
+      st.lastPaneTargetId = validPaneTarget;
+      setIsPaneDragOver(Boolean(validPaneTarget));
+    } else {
+      st.lastPaneTargetId = null;
+      setIsPaneDragOver(false);
+    }
   };
 
   const handleItemTouchEnd = () => {
@@ -518,11 +564,22 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
     }
     const didLongPress = st.longPressed;
     const didDrag = st.dragging;
-    if (didDrag && st.lastTargetId && st.dragIds.length > 0) {
-      onMoveDrop(st.dragIds, st.lastTargetId);
+    if (didDrag && st.dragIds.length > 0) {
+      if (st.lastTabKey) {
+        onTouchTabDrop?.(st.dragIds, st.lastTabKey);
+      } else if (st.lastTargetId) {
+        onMoveDrop(st.dragIds, st.lastTargetId);
+      } else if (st.lastPaneTargetId) {
+        onMoveDrop(st.dragIds, st.lastPaneTargetId);
+      }
+    }
+    if (didDrag) {
+      onTouchTabHover?.(null);
+      onDragStateChange?.(null);
     }
     setTouchDragGhost(null);
     setDropTargetFolderId(null);
+    setIsPaneDragOver(false);
     touchStateRef.current = null;
     if (didLongPress || didDrag) {
       lastGestureEndRef.current = Date.now();
@@ -567,6 +624,18 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
     const dragIds = selectedIds.has(node.id) ? Array.from(selectedIds) : [node.id];
     e.dataTransfer.setData('application/x-exfm-nodes', JSON.stringify(dragIds));
     e.dataTransfer.effectAllowed = 'move';
+    if (!selectedIds.has(node.id)) {
+      onSelectChange(new Set([node.id]));
+    }
+    onDragStateChange?.(dragIds);
+  };
+
+  const handleDragEnd = () => {
+    setDropTargetFolderId(null);
+    setIsPaneDragOver(false);
+    dragCounter.current = 0;
+    onTouchTabHover?.(null);
+    onDragStateChange?.(null);
   };
 
   const handlePaneDragEnter = (e: React.DragEvent) => {
@@ -648,6 +717,7 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
 
   return (
     <div
+      data-drop-pane-folder-id={context.mode !== 'trash' ? targetUploadFolderId : undefined}
       onMouseDown={onFocusPane}
       onDragEnter={handlePaneDragEnter}
       onDragOver={(e) => e.preventDefault()}
@@ -913,6 +983,7 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
                   data-drop-folder-id={item.kind === 'folder' ? item.id : undefined}
                   draggable={!isTouchDevice && context.mode !== 'trash'}
                   onDragStart={(e) => handleDragStart(item, e)}
+                  onDragEnd={handleDragEnd}
                   onDragOver={(e) => {
                     if (item.kind === 'folder' && context.mode !== 'trash') {
                       e.preventDefault();
@@ -1051,6 +1122,7 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
                   data-drop-folder-id={item.kind === 'folder' ? item.id : undefined}
                   draggable={!isTouchDevice && context.mode !== 'trash'}
                   onDragStart={(e) => handleDragStart(item, e)}
+                  onDragEnd={handleDragEnd}
                   onDragOver={(e) => {
                     if (item.kind === 'folder' && context.mode !== 'trash') {
                       e.preventDefault();

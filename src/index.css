@@ -80,6 +80,15 @@ html.is-native-android {
   background-color: rgba(148, 163, 184, 0.4);
 }
 
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
 .no-touch-callout {
   -webkit-touch-callout: none;
   -webkit-user-select: none;

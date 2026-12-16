@@ -10,6 +10,7 @@ import {
   Edit3,
   FileText,
   Film,
+  Folder,
   FolderDown,
   FolderInput,
   FolderPlus,
@@ -174,6 +175,12 @@ interface PaneHistory {
   index: number;
 }
 
+interface StorageTab {
+  id: string;
+  sourceSection: 'internal' | 'sdcard';
+  history: PaneHistory;
+}
+
 function getSectionContext(
   section: NavSection,
   folderId: string,
@@ -246,6 +253,8 @@ export default function App() {
     index: 0,
   });
   const [activePane, setActivePane] = useState<'primary' | 'secondary'>('primary');
+  const [extraStorageTabs, setExtraStorageTabs] = useState<StorageTab[]>([]);
+  const [activeExtraTabId, setActiveExtraTabId] = useState<string | null>(null);
 
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [clipboard, setClipboard] = useState<ClipboardState | null>(null);
@@ -296,8 +305,13 @@ export default function App() {
   const [analyzerRefreshTick, setAnalyzerRefreshTick] = useState(0);
   const pickerExtraNodesRef = useRef<FileNode[]>([]);
   const topSwipeRef = useRef<{ x: number; y: number } | null>(null);
+  const tabSwipeRef = useRef<{ x: number; y: number; time: number } | null>(null);
   const zipBackRef = useRef<(() => boolean) | null>(null);
   const previewBackRef = useRef<(() => boolean) | null>(null);
+  const [dragHoverTabKey, setDragHoverTabKey] = useState<string | null>(null);
+  const dragHoverTabKeyRef = useRef<string | null>(null);
+  const draggingIdsRef = useRef<string[] | null>(null);
+  const dragHoverTimerRef = useRef<number | null>(null);
 
   // Hidden folder picker input (used by Sidebar "Open Local Folder")
   const folderInputRef = useRef<HTMLInputElement>(null);
@@ -469,7 +483,12 @@ export default function App() {
     return map;
   }, [nodes]);
 
-  const primaryFolderId = primaryHistory.stack[primaryHistory.index] || primaryRootId;
+  const activeExtraTab = useMemo(
+    () => (activeExtraTabId ? extraStorageTabs.find((t) => t.id === activeExtraTabId) || null : null),
+    [activeExtraTabId, extraStorageTabs]
+  );
+  const effectivePrimaryHistory = activeExtraTab ? activeExtraTab.history : primaryHistory;
+  const primaryFolderId = effectivePrimaryHistory.stack[effectivePrimaryHistory.index] || primaryRootId;
   const secondaryFolderId = secondaryHistory.stack[secondaryHistory.index] || secondaryRootId;
 
   // Active target folder for uploads / new folders / paste
@@ -640,6 +659,69 @@ export default function App() {
     else setSecondaryHistory(updater);
   };
 
+  const updatePrimaryHistory = useCallback(
+    (updater: (prev: PaneHistory) => PaneHistory) => {
+      if (activeExtraTabId) {
+        setExtraStorageTabs((prev) =>
+          prev.map((t) => (t.id === activeExtraTabId ? { ...t, history: updater(t.history) } : t))
+        );
+      } else {
+        setPrimaryHistory(updater);
+      }
+    },
+    [activeExtraTabId]
+  );
+
+  const handleActivateExtraTab = useCallback(
+    (tabId: string, opts?: { preserveSelection?: boolean }) => {
+      const targetTab = extraStorageTabs.find((t) => t.id === tabId);
+      if (!targetTab) return;
+      const curFolderId = targetTab.history.stack[targetTab.history.index];
+      const curNode = curFolderId ? nodesById[curFolderId] : null;
+      if (isNativeMode && curNode?.nativePath) {
+        loadNativeFolder(curNode.nativePath, curNode.volumeId, true);
+      }
+      setActiveExtraTabId(tabId);
+      setActiveSection(targetTab.sourceSection);
+      setActivePane('primary');
+      if (!opts?.preserveSelection) {
+        setSelectedIds(new Set());
+      }
+      setSearchQuery('');
+    },
+    [extraStorageTabs, nodesById, isNativeMode, loadNativeFolder]
+  );
+
+  const handleCloseExtraTab = useCallback(
+    (tabId: string) => {
+      const idx = extraStorageTabs.findIndex((t) => t.id === tabId);
+      if (idx === -1) return;
+      const closingTab = extraStorageTabs[idx];
+      const remaining = extraStorageTabs.filter((t) => t.id !== tabId);
+      setExtraStorageTabs(remaining);
+      if (activeExtraTabId === tabId) {
+        const nextTab = remaining[idx - 1] || remaining[idx] || null;
+        if (nextTab) {
+          const nextFolderId = nextTab.history.stack[nextTab.history.index];
+          const nextNode = nextFolderId ? nodesById[nextFolderId] : null;
+          if (isNativeMode && nextNode?.nativePath) {
+            loadNativeFolder(nextNode.nativePath, nextNode.volumeId, true);
+          }
+          setActiveExtraTabId(nextTab.id);
+          setActiveSection(nextTab.sourceSection);
+        } else {
+          setActiveExtraTabId(null);
+          setActiveSection(closingTab.sourceSection);
+          const rootId = closingTab.sourceSection === 'sdcard' ? secondaryRootId : primaryRootId;
+          setPrimaryHistory({ stack: [rootId], index: 0 });
+        }
+        setSelectedIds(new Set());
+        setSearchQuery('');
+      }
+    },
+    [extraStorageTabs, activeExtraTabId, nodesById, isNativeMode, loadNativeFolder, primaryRootId, secondaryRootId]
+  );
+
   const navigateToFolder = useCallback(
     (folderId: string, pane: 'primary' | 'secondary' = 'primary') => {
       const target = nodesById[folderId];
@@ -647,33 +729,90 @@ export default function App() {
       if (isNativeMode && target.nativePath) {
         loadNativeFolder(target.nativePath, target.volumeId, true);
       }
-      pushPaneHistory(pane, folderId);
-      if (pane === 'primary') {
-        setActiveSection(target.volumeId === 'sdcard' ? 'sdcard' : 'internal');
+
+      // Opening a non-root folder from the main Internal Storage or SD Card tab opens a new storage tab
+      const isMainStorageTab =
+        pane === 'primary' &&
+        !settings.dualPane &&
+        !activeExtraTabId &&
+        (activeSection === 'internal' || activeSection === 'sdcard');
+      const isRootVolume = folderId === primaryRootId || folderId === secondaryRootId;
+
+      if (isMainStorageTab && !isRootVolume) {
+        const existingTab = extraStorageTabs.find(
+          (t) => t.history.stack[t.history.index] === folderId
+        );
+        if (existingTab) {
+          setActiveExtraTabId(existingTab.id);
+          setActiveSection(existingTab.sourceSection);
+        } else {
+          const sourceSection: 'internal' | 'sdcard' =
+            target.volumeId === 'sdcard' ? 'sdcard' : 'internal';
+          const newTab: StorageTab = {
+            id: `tab-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            sourceSection,
+            history: { stack: [folderId], index: 0 },
+          };
+          setExtraStorageTabs((prev) => [...prev, newTab]);
+          setActiveExtraTabId(newTab.id);
+          setActiveSection(sourceSection);
+        }
+        setSelectedIds(new Set());
+        setSearchQuery('');
+        return;
+      }
+
+      if (pane === 'primary' && activeExtraTabId) {
+        updatePrimaryHistory((prev) => {
+          if (prev.stack[prev.index] === folderId) return prev;
+          const sliced = prev.stack.slice(0, prev.index + 1);
+          sliced.push(folderId);
+          return { stack: sliced, index: sliced.length - 1 };
+        });
+      } else {
+        pushPaneHistory(pane, folderId);
+        if (pane === 'primary') {
+          setActiveExtraTabId(null);
+          setActiveSection(target.volumeId === 'sdcard' ? 'sdcard' : 'internal');
+        }
       }
       setSelectedIds(new Set());
       setSearchQuery('');
     },
-    [nodesById, isNativeMode, loadNativeFolder]
+    [
+      nodesById,
+      isNativeMode,
+      loadNativeFolder,
+      settings.dualPane,
+      activeExtraTabId,
+      activeSection,
+      primaryRootId,
+      secondaryRootId,
+      extraStorageTabs,
+      updatePrimaryHistory,
+    ]
   );
 
-  const handleSelectSection = (section: NavSection) => {
+  const handleSelectSection = (section: NavSection, opts?: { preserveSelection?: boolean }) => {
+    setActiveExtraTabId(null);
     setActiveSection(section);
-    setSelectedIds(new Set());
+    if (!opts?.preserveSelection) {
+      setSelectedIds(new Set());
+    }
     setSearchQuery('');
     if (section === 'internal') {
       const rootVol = activeVolumes[0];
       if (isNativeMode && rootVol) {
         loadNativeFolder(rootVol.rootPath, rootVol.id, true);
       }
-      pushPaneHistory('primary', primaryRootId);
+      setPrimaryHistory({ stack: [primaryRootId], index: 0 });
       setActivePane('primary');
     } else if (section === 'sdcard') {
       const sdVol = activeVolumes[1] || activeVolumes[0];
       if (isNativeMode && sdVol) {
         loadNativeFolder(sdVol.rootPath, sdVol.id, true);
       }
-      pushPaneHistory('primary', secondaryRootId);
+      setPrimaryHistory({ stack: [secondaryRootId], index: 0 });
       setActivePane('primary');
     } else if (section === 'downloads') {
       if (isNativeMode && nativeInternalRootPath) {
@@ -730,6 +869,124 @@ export default function App() {
     } else if (section === 'trash' && isNativeMode) {
       loadNativeRecycleBinItems();
     }
+  };
+
+  useEffect(() => {
+    return () => {
+      if (dragHoverTimerRef.current) window.clearTimeout(dragHoverTimerRef.current);
+    };
+  }, []);
+
+  const isTabKeyActive = useCallback(
+    (tabKey: string) => {
+      if (tabKey.startsWith('extra:')) {
+        return activeExtraTabId === tabKey.slice(6);
+      }
+      if (tabKey.startsWith('base:')) {
+        return !activeExtraTabId && activeSection === tabKey.slice(5);
+      }
+      return false;
+    },
+    [activeExtraTabId, activeSection]
+  );
+
+  const resolveTabTargetFolderId = useCallback(
+    (tabKey: string): string | null => {
+      if (tabKey === 'base:internal') return primaryRootId;
+      if (tabKey === 'base:sdcard') return secondaryRootId;
+      if (tabKey.startsWith('extra:')) {
+        const tid = tabKey.slice(6);
+        const tab = extraStorageTabs.find((t) => t.id === tid);
+        return tab ? tab.history.stack[tab.history.index] || null : null;
+      }
+      return null;
+    },
+    [primaryRootId, secondaryRootId, extraStorageTabs]
+  );
+
+  const activateTabByKeyRef = useRef<(tabKey: string, preserveSelection: boolean) => void>(() => {});
+  activateTabByKeyRef.current = (tabKey, preserveSelection) => {
+    if (tabKey === 'base:internal') {
+      handleSelectSection('internal', { preserveSelection });
+    } else if (tabKey === 'base:sdcard') {
+      handleSelectSection('sdcard', { preserveSelection });
+    } else if (tabKey.startsWith('extra:')) {
+      handleActivateExtraTab(tabKey.slice(6), { preserveSelection });
+    }
+  };
+
+  const handleTabDragHover = useCallback(
+    (tabKey: string | null) => {
+      if (dragHoverTabKeyRef.current === tabKey) return;
+      dragHoverTabKeyRef.current = tabKey;
+      if (dragHoverTimerRef.current) {
+        window.clearTimeout(dragHoverTimerRef.current);
+        dragHoverTimerRef.current = null;
+      }
+      setDragHoverTabKey(tabKey);
+      if (tabKey && !isTabKeyActive(tabKey)) {
+        dragHoverTimerRef.current = window.setTimeout(() => {
+          dragHoverTimerRef.current = null;
+          activateTabByKeyRef.current(tabKey, true);
+          dragHoverTabKeyRef.current = null;
+          setDragHoverTabKey(null);
+        }, 450);
+      }
+    },
+    [isTabKeyActive]
+  );
+
+  const moveNodesToFolderRef = useRef<
+    (ids: string[], targetFolderId: string, extraNodes?: FileNode[]) => void
+  >(() => {});
+
+  const handleTabDrop = useCallback(
+    (dragIds: string[], tabKey: string) => {
+      if (dragHoverTimerRef.current) {
+        window.clearTimeout(dragHoverTimerRef.current);
+        dragHoverTimerRef.current = null;
+      }
+      dragHoverTabKeyRef.current = null;
+      setDragHoverTabKey(null);
+      const targetFolderId = resolveTabTargetFolderId(tabKey);
+      if (!targetFolderId || dragIds.length === 0) return;
+      if (dragIds.every((id) => nodesById[id]?.parentId === targetFolderId)) return;
+      moveNodesToFolderRef.current(dragIds, targetFolderId);
+    },
+    [resolveTabTargetFolderId, nodesById]
+  );
+
+  const handleHeaderTabDragOver = (tabKey: string, e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = 'move';
+    if (dragHoverTabKeyRef.current !== tabKey) {
+      handleTabDragHover(tabKey);
+    }
+  };
+
+  const handleHeaderTabDragLeave = (tabKey: string, e: React.DragEvent) => {
+    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+    if (dragHoverTabKeyRef.current === tabKey) {
+      handleTabDragHover(null);
+    }
+  };
+
+  const handleHeaderTabDrop = (tabKey: string, e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    let dragIds = draggingIdsRef.current || [];
+    const raw = e.dataTransfer.getData('application/x-exfm-nodes');
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as string[];
+        if (Array.isArray(parsed) && parsed.length > 0) dragIds = parsed;
+      } catch {
+        // ignore
+      }
+    }
+    draggingIdsRef.current = null;
+    handleTabDrop(dragIds, tabKey);
   };
 
   const handleToggleDualPane = () => {
@@ -1224,6 +1481,7 @@ export default function App() {
     },
     [nodes, nodesById, collectSubtreeIds, showToast, isNativeMode, loadNativeFolder]
   );
+  moveNodesToFolderRef.current = moveNodesToFolder;
 
   const copyNodesToFolder = useCallback(
     async (ids: string[], targetFolderId: string) => {
@@ -1668,6 +1926,7 @@ export default function App() {
       }
       loadNativeFolder(pin.nativePath, pin.volumeId, true);
       pushPaneHistory('primary', pin.id);
+      setActiveExtraTabId(null);
       setActiveSection(pin.volumeId === 'sdcard' ? 'sdcard' : 'internal');
       setSelectedIds(new Set());
       setSearchQuery('');
@@ -2219,21 +2478,27 @@ export default function App() {
       return true;
     }
     if (activeSection === 'internal' || activeSection === 'sdcard' || activeSection === 'downloads') {
-      const history = activePane === 'secondary' && settings.dualPane ? secondaryHistory : primaryHistory;
+      const isSecondary = activePane === 'secondary' && settings.dualPane;
+      const history = isSecondary ? secondaryHistory : effectivePrimaryHistory;
       if (history.index > 0) {
-        if (activePane === 'secondary' && settings.dualPane) {
+        if (isSecondary) {
           setSecondaryHistory((p) => ({ ...p, index: Math.max(0, p.index - 1) }));
         } else {
-          setPrimaryHistory((p) => ({ ...p, index: Math.max(0, p.index - 1) }));
+          updatePrimaryHistory((p) => ({ ...p, index: Math.max(0, p.index - 1) }));
         }
+        return true;
+      }
+      if (!isSecondary && activeExtraTabId) {
+        handleCloseExtraTab(activeExtraTabId);
         return true;
       }
       const curId = history.stack[history.index];
       const curNode = curId ? nodesById[curId] : null;
       if (curNode?.parentId && nodesById[curNode.parentId]) {
-        navigateToFolder(curNode.parentId, activePane === 'secondary' && settings.dualPane ? 'secondary' : 'primary');
+        navigateToFolder(curNode.parentId, isSecondary ? 'secondary' : 'primary');
         return true;
       }
+      setActiveExtraTabId(null);
       setActiveSection('home');
       return true;
     }
@@ -2316,7 +2581,9 @@ export default function App() {
       <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
         {/* Compact Single-Row Blue Top Bar with Icon-Only Tabs + Slide-Left Clipboard Gesture */}
         <header
-          className="bg-[#1D6FD8] dark:bg-[#132238] text-white shrink-0 shadow-xs pt-safe select-none"
+          className={`bg-[#1D6FD8] dark:bg-[#132238] text-white shrink-0 pt-safe select-none ${
+            activeSection === 'home' ? '' : 'shadow-xs'
+          }`}
           onTouchStart={(e) => {
             if (e.touches.length === 1) {
               topSwipeRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
@@ -2327,7 +2594,7 @@ export default function App() {
             const dx = e.changedTouches[0].clientX - topSwipeRef.current.x;
             const dy = e.changedTouches[0].clientY - topSwipeRef.current.y;
             topSwipeRef.current = null;
-            if (dx < -45 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+            if (dx < -45 && Math.abs(dx) > Math.abs(dy) * 1.2 && !draggingIdsRef.current) {
               setClipboardOpen(true);
             }
           }}
@@ -2341,7 +2608,7 @@ export default function App() {
             const dx = e.clientX - topSwipeRef.current.x;
             const dy = e.clientY - topSwipeRef.current.y;
             topSwipeRef.current = null;
-            if (dx < -55 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+            if (dx < -55 && Math.abs(dx) > Math.abs(dy) * 1.2 && !draggingIdsRef.current) {
               setClipboardOpen(true);
             }
           }}
@@ -2350,7 +2617,7 @@ export default function App() {
           }}
         >
           <div className="h-14 px-2 sm:px-4 flex items-center justify-between gap-1.5">
-            {/* Left zone: Menu button + Compact Tabs (icon only when unselected, icon+name when selected) */}
+            {/* Left zone: Menu button + Compact selection badge (when selecting) + Tabs always visible */}
             <div className="flex items-center gap-1 min-w-0 flex-1 overflow-x-auto explorer-scroll">
               <button
                 onClick={() => setMobileMenuOpen(true)}
@@ -2360,55 +2627,130 @@ export default function App() {
                 <Menu className="w-5 h-5" />
               </button>
 
-              {selectedIds.size > 0 ? (
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <button
-                    onClick={() => setSelectedIds(new Set())}
-                    aria-label="Clear selection"
-                    className="p-1.5 rounded-full text-white/90 hover:bg-white/15 shrink-0"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                  <span className="font-display text-[15.5px] font-semibold tracking-tight whitespace-nowrap tabular-nums">
-                    {selectedIds.size} selected
-                  </span>
-                </div>
-              ) : (
-                <nav
-                  aria-label="Workspace tabs"
-                  className="flex items-center gap-1 min-w-0"
+              {selectedIds.size > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedIds(new Set())}
+                  title="Clear selection"
+                  aria-label={`Clear ${selectedIds.size} selected`}
+                  className="h-8 pl-2 pr-2.5 mr-0.5 rounded-full bg-white/25 hover:bg-white/35 text-white flex items-center gap-1 shrink-0 transition-colors"
                 >
-                  {(
-                    [
-                      { id: 'home', label: 'Home', Icon: Home },
-                      { id: 'internal', label: 'Internal', Icon: HardDrive },
-                      { id: 'sdcard', label: 'SD Card', Icon: MemoryStick },
-                    ] as Array<{ id: NavSection; label: string; Icon: React.ComponentType<{ className?: string }> }>
-                  ).map((tab) => {
-                    const isActive = activeSection === tab.id;
-                    const Icon = tab.Icon;
-                    return (
-                      <button
-                        key={tab.id}
-                        type="button"
-                        onClick={() => handleSelectSection(tab.id)}
-                        title={tab.label}
-                        aria-label={tab.label}
-                        className={`relative h-9 rounded-full flex items-center gap-1.5 shrink-0 transition-all whitespace-nowrap ${
-                          isActive
+                  <X className="w-3.5 h-3.5" />
+                  <span className="text-[12px] font-semibold leading-none tabular-nums">
+                    {selectedIds.size}
+                  </span>
+                </button>
+              )}
+
+              <nav
+                aria-label="Workspace tabs"
+                className="flex items-center gap-1 min-w-0"
+              >
+                {(
+                  [
+                    { id: 'home', label: 'Home', Icon: Home, droppable: false },
+                    { id: 'internal', label: 'Internal', Icon: HardDrive, droppable: true },
+                    { id: 'sdcard', label: 'SD Card', Icon: MemoryStick, droppable: true },
+                  ] as Array<{
+                    id: NavSection;
+                    label: string;
+                    Icon: React.ComponentType<{ className?: string }>;
+                    droppable: boolean;
+                  }>
+                ).map((tab) => {
+                  const tabKey = `base:${tab.id}`;
+                  const isActive = !activeExtraTabId && activeSection === tab.id;
+                  const isDragHover = tab.droppable && dragHoverTabKey === tabKey;
+                  const showLabel = isActive || isDragHover;
+                  const Icon = tab.Icon;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      data-tab-drop-key={tab.droppable ? tabKey : undefined}
+                      onClick={() => handleSelectSection(tab.id)}
+                      onDragOver={tab.droppable ? (e) => handleHeaderTabDragOver(tabKey, e) : undefined}
+                      onDragLeave={tab.droppable ? (e) => handleHeaderTabDragLeave(tabKey, e) : undefined}
+                      onDrop={tab.droppable ? (e) => handleHeaderTabDrop(tabKey, e) : undefined}
+                      title={tab.label}
+                      aria-label={tab.label}
+                      className={`relative h-9 rounded-full flex items-center gap-1.5 shrink-0 transition-all whitespace-nowrap ${
+                        isDragHover
+                          ? 'px-3 bg-white/35 ring-2 ring-white text-white font-semibold scale-[1.03]'
+                          : showLabel
                             ? 'px-3 bg-white/20 text-white font-semibold'
                             : 'w-9 justify-center text-white/75 hover:text-white hover:bg-white/10'
-                        }`}
-                      >
-                        <Icon className="w-[18px] h-[18px] shrink-0" />
-                        {isActive && (
-                          <span className="text-[13px] leading-none">{tab.label}</span>
-                        )}
-                      </button>
-                    );
-                  })}
+                      }`}
+                    >
+                      <Icon className="w-[18px] h-[18px] shrink-0 pointer-events-none" />
+                      {showLabel && (
+                        <span className="text-[13px] leading-none pointer-events-none">
+                          {tab.label}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
 
-                  {!['home', 'internal', 'sdcard'].includes(activeSection) && (() => {
+                {/* Dynamic folder storage tabs opened from Internal Storage or SD Card */}
+                {extraStorageTabs.map((tab) => {
+                  const tabKey = `extra:${tab.id}`;
+                  const isActive = activeExtraTabId === tab.id;
+                  const isDragHover = dragHoverTabKey === tabKey;
+                  const folderId = tab.history.stack[tab.history.index];
+                  const folderLabel = nodesById[folderId]?.name || 'Folder';
+                  return isActive ? (
+                    <div
+                      key={tab.id}
+                      data-tab-drop-key={tabKey}
+                      onDragOver={(e) => handleHeaderTabDragOver(tabKey, e)}
+                      onDragLeave={(e) => handleHeaderTabDragLeave(tabKey, e)}
+                      onDrop={(e) => handleHeaderTabDrop(tabKey, e)}
+                      className={`h-9 pl-3 pr-1.5 rounded-full text-white font-semibold flex items-center gap-1.5 shrink-0 whitespace-nowrap transition-all ${
+                        isDragHover ? 'bg-white/35 ring-2 ring-white scale-[1.03]' : 'bg-white/20'
+                      }`}
+                    >
+                      <Folder className="w-[17px] h-[17px] shrink-0 pointer-events-none" />
+                      <span className="text-[13px] leading-none max-w-[96px] sm:max-w-[150px] truncate pointer-events-none">
+                        {folderLabel}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleCloseExtraTab(tab.id)}
+                        aria-label={`Close ${folderLabel} tab`}
+                        className="p-0.5 rounded-full hover:bg-white/20 text-white/85 hover:text-white"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      data-tab-drop-key={tabKey}
+                      onClick={() => handleActivateExtraTab(tab.id)}
+                      onDragOver={(e) => handleHeaderTabDragOver(tabKey, e)}
+                      onDragLeave={(e) => handleHeaderTabDragLeave(tabKey, e)}
+                      onDrop={(e) => handleHeaderTabDrop(tabKey, e)}
+                      title={folderLabel}
+                      aria-label={folderLabel}
+                      className={`h-9 rounded-full flex items-center justify-center shrink-0 transition-all whitespace-nowrap ${
+                        isDragHover
+                          ? 'px-3 gap-1.5 bg-white/35 ring-2 ring-white text-white font-semibold scale-[1.03]'
+                          : 'w-9 text-white/75 hover:text-white hover:bg-white/10'
+                      }`}
+                    >
+                      <Folder className="w-[18px] h-[18px] shrink-0 pointer-events-none" />
+                      {isDragHover && (
+                        <span className="text-[13px] leading-none max-w-[96px] sm:max-w-[140px] truncate pointer-events-none">
+                          {folderLabel}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+
+                  {!['home', 'internal', 'sdcard'].includes(activeSection) && !activeExtraTabId && (() => {
                     const extraMeta: Record<string, { label: string; Icon: React.ComponentType<{ className?: string }> }> = {
                       apps: { label: 'Apps', Icon: AppWindow },
                       tools: { label: 'Tools', Icon: Wrench },
@@ -2447,7 +2789,6 @@ export default function App() {
                     );
                   })()}
                 </nav>
-              )}
             </div>
 
             {/* Right zone: Search, New, View Options, Dual Pane (no Clipboard button — swipe left on header!) */}
@@ -2543,8 +2884,90 @@ export default function App() {
           </div>
         </header>
 
-        {/* Main Viewport */}
-        <main className="flex-1 min-h-0 overflow-hidden relative flex flex-col">
+        {/* Main Viewport (swipe left/right to switch between Home, Internal, and SD Card tabs) */}
+        <main
+          className="flex-1 min-h-0 overflow-hidden relative flex flex-col"
+          onTouchStart={(e) => {
+            if (e.touches.length !== 1) {
+              tabSwipeRef.current = null;
+              return;
+            }
+            if (
+              settings.dualPane ||
+              selectedIds.size > 0 ||
+              previewState ||
+              zipBrowserNode ||
+              folderAnalyzerOpen ||
+              apkPrompt ||
+              clipboardOpen ||
+              createModal.open ||
+              renameNode ||
+              pickerModal.open ||
+              confirmModal.open ||
+              viewOptionsOpen ||
+              mobileMenuOpen ||
+              permissionOpen
+            ) {
+              tabSwipeRef.current = null;
+              return;
+            }
+            if (!['home', 'internal', 'sdcard'].includes(activeSection)) {
+              tabSwipeRef.current = null;
+              return;
+            }
+            const target = e.target as HTMLElement | null;
+            if (
+              target?.closest(
+                'input, textarea, select, [data-no-tab-swipe], .overflow-x-auto, .explorer-scroll.overflow-x-auto'
+              )
+            ) {
+              tabSwipeRef.current = null;
+              return;
+            }
+            tabSwipeRef.current = {
+              x: e.touches[0].clientX,
+              y: e.touches[0].clientY,
+              time: Date.now(),
+            };
+          }}
+          onTouchEnd={(e) => {
+            const start = tabSwipeRef.current;
+            tabSwipeRef.current = null;
+            if (!start || e.changedTouches.length === 0) return;
+            // Skip if a file/folder drag gesture is active
+            if (document.querySelector('.drag-pop-active, .item-drag-source')) return;
+            const elapsed = Date.now() - start.time;
+            if (elapsed > 600) return;
+            const dx = e.changedTouches[0].clientX - start.x;
+            const dy = e.changedTouches[0].clientY - start.y;
+            if (Math.abs(dx) < 70 || Math.abs(dx) < Math.abs(dy) * 1.6) return;
+
+            const orderedTabs: Array<{ kind: 'base'; id: NavSection } | { kind: 'extra'; id: string }> = [
+              { kind: 'base', id: 'home' },
+              { kind: 'base', id: 'internal' },
+              { kind: 'base', id: 'sdcard' },
+              ...extraStorageTabs.map((t) => ({ kind: 'extra' as const, id: t.id })),
+            ];
+            const idx = activeExtraTabId
+              ? orderedTabs.findIndex((t) => t.kind === 'extra' && t.id === activeExtraTabId)
+              : orderedTabs.findIndex((t) => t.kind === 'base' && t.id === activeSection);
+            if (idx === -1) return;
+
+            const targetTab =
+              dx < 0 && idx < orderedTabs.length - 1
+                ? orderedTabs[idx + 1]
+                : dx > 0 && idx > 0
+                  ? orderedTabs[idx - 1]
+                  : null;
+            if (!targetTab) return;
+
+            if (targetTab.kind === 'extra') handleActivateExtraTab(targetTab.id);
+            else handleSelectSection(targetTab.id);
+          }}
+          onTouchCancel={() => {
+            tabSwipeRef.current = null;
+          }}
+        >
           {isNativeAndroid && !nativeHasPermission && (
             <div className="px-3 sm:px-4 py-2.5 bg-amber-50 dark:bg-amber-500/10 border-b border-amber-200 dark:border-amber-500/25 flex items-center justify-between gap-3 text-[12.5px] text-amber-900 dark:text-amber-200 shrink-0">
               <div className="flex items-center gap-2 min-w-0">
@@ -2564,7 +2987,7 @@ export default function App() {
           )}
 
           {activeSection === 'home' ? (
-            <div className="flex-1 overflow-y-auto explorer-scroll">
+            <div className="flex-1 overflow-y-auto no-scrollbar">
               <HomeDashboard
                 volumes={activeVolumes}
                 volumeStats={volumeStats}
@@ -2637,13 +3060,13 @@ export default function App() {
                 showHidden={settings.showHidden}
                 selectedIds={selectedIds}
                 cutIds={cutIdSet}
-                canGoBack={primaryHistory.index > 0}
-                canGoForward={primaryHistory.index < primaryHistory.stack.length - 1}
+                canGoBack={effectivePrimaryHistory.index > 0}
+                canGoForward={effectivePrimaryHistory.index < effectivePrimaryHistory.stack.length - 1}
                 onBack={() =>
-                  setPrimaryHistory((p) => ({ ...p, index: Math.max(0, p.index - 1) }))
+                  updatePrimaryHistory((p) => ({ ...p, index: Math.max(0, p.index - 1) }))
                 }
                 onForward={() =>
-                  setPrimaryHistory((p) => ({
+                  updatePrimaryHistory((p) => ({
                     ...p,
                     index: Math.min(p.stack.length - 1, p.index + 1),
                   }))
@@ -2685,6 +3108,12 @@ export default function App() {
                 pinnedFolderIds={pinnedFolderIds}
                 onTogglePinFolder={handleTogglePinFolder}
                 onShare={handleShareNodes}
+                onDragStateChange={(ids) => {
+                  draggingIdsRef.current = ids;
+                  if (!ids) handleTabDragHover(null);
+                }}
+                onTouchTabHover={handleTabDragHover}
+                onTouchTabDrop={handleTabDrop}
                 searchQuery={searchQuery}
                 onSearchChange={setSearchQuery}
                 compact={settings.dualPane}
@@ -2758,6 +3187,12 @@ export default function App() {
                   pinnedFolderIds={pinnedFolderIds}
                   onTogglePinFolder={handleTogglePinFolder}
                   onShare={handleShareNodes}
+                  onDragStateChange={(ids) => {
+                    draggingIdsRef.current = ids;
+                    if (!ids) handleTabDragHover(null);
+                  }}
+                  onTouchTabHover={handleTabDragHover}
+                  onTouchTabDrop={handleTabDrop}
                   searchQuery=""
                   compact
                   onClosePane={() => setSettings((prev) => ({ ...prev, dualPane: false }))}

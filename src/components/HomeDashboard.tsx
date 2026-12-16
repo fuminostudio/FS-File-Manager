@@ -259,34 +259,65 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   ];
 
   return (
-    <div className="max-w-[920px] mx-auto px-3 sm:px-5 py-4 space-y-4">
-      {/* Compact Storage Volume Strip */}
-      <section aria-label="Storage volumes" className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+    <div className="min-h-full flex flex-col pt-3 gap-5 bg-[#1D6FD8] dark:bg-[#132238]">
+      {/* Compact Vertical SD-Card Storage Strip */}
+      <section
+        aria-label="Storage volumes"
+        className="w-full max-w-[430px] sm:max-w-[460px] mx-auto px-4 sm:px-5 pt-1 grid grid-cols-2 gap-3.5 sm:gap-5"
+      >
         {volumes.map((vol) => {
           const stats = volumeStats[vol.id];
           const usedPct = Math.min(100, (stats.usedBytes / vol.capacityBytes) * 100);
           const freeBytes = Math.max(0, vol.capacityBytes - stats.usedBytes);
-          const ringColor = vol.id === 'internal' ? '#1D6FD8' : '#0D9488';
+          const isInternal = vol.id === 'internal';
+          const ringColor = isInternal ? '#1D6FD8' : '#0D9488';
 
           return (
             <button
               key={vol.id}
+              type="button"
               onClick={() => onNavigateSection(vol.id)}
-              className="group text-left bg-white dark:bg-[#161B22] border border-slate-200 dark:border-slate-800 rounded-2xl p-4 hover:border-blue-400 dark:hover:border-blue-500/60 transition-colors flex items-center gap-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+              className="group relative aspect-[3/4] w-full text-center transition-transform duration-150 hover:-translate-y-0.5 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80 rounded-2xl"
             >
-              <RingGauge percent={usedPct} strokeColor={ringColor} />
-              <div className="flex-1 min-w-0">
-                <div className="flex items-center justify-between gap-2">
-                  <h2 className="font-display text-[15px] font-semibold text-slate-900 dark:text-white truncate">
-                    {vol.label}
-                  </h2>
-                  <ChevronRight className="w-4 h-4 text-slate-400 group-hover:text-blue-600 dark:group-hover:text-blue-400 shrink-0 transition-colors" />
-                </div>
-                <div className="mt-0.5 font-mono tabular-nums text-[12.5px] text-slate-600 dark:text-slate-300 truncate">
-                  {formatBytes(stats.usedBytes)} / {formatBytes(vol.capacityBytes, 0)}
-                </div>
-                <div className="mt-0.5 text-[11.5px] text-slate-400 dark:text-slate-500 tabular-nums truncate">
-                  {formatBytes(freeBytes)} free · {stats.fileCount} files
+              {/* Crisp Vertical SD Card Silhouette */}
+              <svg
+                viewBox="0 0 180 240"
+                className="absolute inset-0 w-full h-full drop-shadow-md pointer-events-none"
+                aria-hidden="true"
+              >
+                <path
+                  d="M 16 2 L 132 2 Q 138 2 142 6 L 174 38 Q 178 42 178 48 L 178 224 Q 178 238 164 238 L 16 238 Q 2 238 2 224 L 2 94 L 6 91 L 6 73 L 2 70 L 2 16 Q 2 2 16 2 Z"
+                  className="fill-white dark:fill-[#161B22] stroke-white/40 dark:stroke-slate-700/80 group-hover:stroke-white/90 dark:group-hover:stroke-blue-400/70 transition-colors"
+                  strokeWidth="2"
+                />
+                {/* Subtle SD gold/slate contact pins along the top edge */}
+                <g className="fill-slate-200/85 dark:fill-slate-700/75">
+                  <rect x="20" y="13" width="12" height="17" rx="2.5" />
+                  <rect x="38" y="13" width="12" height="17" rx="2.5" />
+                  <rect x="56" y="13" width="12" height="17" rx="2.5" />
+                  <rect x="74" y="13" width="12" height="17" rx="2.5" />
+                  <rect x="92" y="13" width="12" height="17" rx="2.5" />
+                  <rect x="110" y="13" width="12" height="17" rx="2.5" />
+                </g>
+              </svg>
+
+              {/* Card Content */}
+              <div className="relative z-10 h-full w-full flex flex-col items-center justify-between px-3 pt-11 sm:pt-12 pb-4 sm:pb-5">
+                <RingGauge percent={usedPct} strokeColor={ringColor} size={62} />
+
+                <div className="w-full min-w-0 flex flex-col items-center gap-0.5">
+                  <div className="flex items-center justify-center gap-1 max-w-full">
+                    <h2 className="font-display text-[13.5px] sm:text-[14.5px] font-semibold text-slate-900 dark:text-white truncate">
+                      {vol.label}
+                    </h2>
+                    <ChevronRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-blue-600 dark:group-hover:text-blue-400 shrink-0 transition-colors" />
+                  </div>
+                  <div className="font-mono tabular-nums text-[11px] sm:text-[12px] font-medium text-slate-600 dark:text-slate-300 truncate max-w-full">
+                    {formatBytes(stats.usedBytes)} / {formatBytes(vol.capacityBytes, 0)}
+                  </div>
+                  <div className="text-[10.5px] sm:text-[11px] text-slate-400 dark:text-slate-500 tabular-nums truncate max-w-full">
+                    {formatBytes(freeBytes)} free
+                  </div>
                 </div>
               </div>
             </button>
@@ -294,12 +325,12 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
         })}
       </section>
 
-      {/* Single Combined Minimalist 4x4 Grid */}
+      {/* Full-width edge-to-edge 4x4 Grid container (rounded top, no bottom line) */}
       <section
         aria-label="Quick access and tools"
-        className="bg-white dark:bg-[#161B22] border border-slate-200 dark:border-slate-800 rounded-2xl p-3 sm:p-5"
+        className="w-full flex-1 bg-white dark:bg-[#161B22] rounded-t-3xl px-3 sm:px-6 pt-5 pb-[calc(1.5rem+var(--safe-bottom))]"
       >
-        <div className="grid grid-cols-4 gap-y-5 gap-x-1.5 sm:gap-x-4">
+        <div className="max-w-[920px] mx-auto grid grid-cols-4 gap-y-5 gap-x-1.5 sm:gap-x-4">
           {tiles.map((tile) => {
             const Icon = tile.Icon;
             return (
