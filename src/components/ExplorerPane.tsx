@@ -102,6 +102,7 @@ interface ExplorerPaneProps {
   onDragStateChange?: (dragIds: string[] | null) => void;
   onTouchTabHover?: (tabKey: string | null) => void;
   onTouchTabDrop?: (dragIds: string[], tabKey: string) => void;
+  onTouchTabDragMove?: (clientX: number, clientY: number) => void;
   searchQuery: string;
   onSearchChange?: (q: string) => void;
   compact?: boolean;
@@ -161,6 +162,7 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
   onDragStateChange,
   onTouchTabHover,
   onTouchTabDrop,
+  onTouchTabDragMove,
   searchQuery,
   onSearchChange,
   compact = false,
@@ -510,6 +512,8 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
       x: touch.clientX,
       y: touch.clientY,
     });
+
+    onTouchTabDragMove?.(touch.clientX, touch.clientY);
 
     const el = document.elementFromPoint(touch.clientX, touch.clientY);
     const tabEl = el?.closest?.('[data-tab-drop-key]') as HTMLElement | null;

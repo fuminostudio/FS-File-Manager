@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
@@ -31,9 +31,12 @@ import {
   formatDateExact,
   getEffectiveExtension,
   getExtension,
+  isCbzFile,
   isDocxFile,
+  isGlbFile,
   isPdfFile,
   isSpreadsheetFile,
+  isSvgFile,
   isTextEditable,
 } from '../utils/format';
 import { inspectZipBlob, ZipEntryInfo } from '../utils/zipUtils';
@@ -54,6 +57,8 @@ import { PdfReader } from './readers/PdfReader';
 import { SpreadsheetReader } from './readers/SpreadsheetReader';
 import { DocxReader } from './readers/DocxReader';
 import { HexViewer } from './readers/HexViewer';
+import { GlbViewer } from './readers/GlbViewer';
+import { ComicReader } from './readers/ComicReader';
 import { VideoPlayer } from './VideoPlayer';
 import { MusicPlayer } from './MusicPlayer';
 
@@ -98,7 +103,10 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
   const [zipLoading, setZipLoading] = useState(false);
   const [nativeError, setNativeError] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<ViewerMode>('editor');
+  const [svgBg, setSvgBg] = useState<'checker' | 'white' | 'dark'>('checker');
+  const [svgBlobUrl, setSvgBlobUrl] = useState<string | null>(null);
 
+  const htmlIframeRef = useRef<HTMLIFrameElement>(null);
   const pinchRef = useRef<{ dist: number; startZoom: number } | null>(null);
   const dragRef = useRef<{ x: number; y: number; startPanX: number; startPanY: number } | null>(null);
   const swipeRef = useRef<{ x: number; y: number; locked: 'x' | 'y' | null } | null>(null);
@@ -112,14 +120,17 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
   const isPdf = node ? isPdfFile(node) : false;
   const isDocx = node ? isDocxFile(node) : false;
   const isSheet = node ? isSpreadsheetFile(node) : false;
+  const isGlb = node ? isGlbFile(node) : false;
+  const isCbz = node ? isCbzFile(node) : false;
   const isCsv = ext === 'csv' || ext === 'tsv';
   const isMd = ext === 'md' || ext === 'mdx' || ext === 'markdown';
   const isHtml = ext === 'html' || ext === 'htm' || ext === 'xhtml';
-  const isSvg = ext === 'svg';
+  const isSvg = node ? isSvgFile(node) : false;
   const isZip = rawExt === 'zip';
   const isApk = category === 'apks';
-  const editable = node ? isTextEditable(node) && !isPdf && !isDocx : false;
+  const editable = node ? isTextEditable(node) && !isPdf && !isDocx && !isGlb && !isCbz : false;
   const isRasterImage = category === 'images' && !isSvg;
+  const isVisualImage = isRasterImage || (isSvg && viewMode === 'preview');
 
   const imageGallery = galleryNodes.filter(
     (g) => g.kind === 'file' && (g.category || detectCategory(g.name, g.mimeType)) === 'images'
@@ -166,7 +177,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
 
     // Load binary blob if available (native Android file, IndexedDB blob, or sample PDF)
     if (node.nativePath) {
-      if (isPdfFile(node) || isDocxFile(node) || isSpreadsheetFile(node) || category === 'apks' || (!isTextEditable(node) && !['images', 'audio', 'videos'].includes(category))) {
+      if (isPdfFile(node) || isDocxFile(node) || isSpreadsheetFile(node) || isGlbFile(node) || isCbzFile(node) || category === 'apks' || (!isTextEditable(node) && !['images', 'audio', 'videos'].includes(category))) {
         const res = readNativeFileBlob(node.nativePath, node.mimeType);
         if (res.ok && res.blob) {
           setActiveBlob(res.blob);
@@ -246,6 +257,69 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
       }
     }
   }, [node?.id]);
+
+  // Safe image/svg+xml Blob URL for live SVG preview (updates when user edits SVG code)
+  useEffect(() => {
+    if (!isSvg || !textDraft) {
+      setSvgBlobUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return null;
+      });
+      return;
+    }
+    const blob = new Blob([textDraft], { type: 'image/svg+xml' });
+    const url = URL.createObjectURL(blob);
+    setSvgBlobUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return url;
+    });
+    return () => {
+      URL.revokeObjectURL(url);
+    };
+  }, [isSvg, textDraft]);
+
+  // Safe per-file localStorage bridge for sandboxed HTML preview (keeps allow-same-origin disabled)
+  const htmlStoreKey = node ? `fsfm_html_store:${node.id}` : '';
+  useEffect(() => {
+    if (!isHtml || !node || !htmlStoreKey) return;
+    const onMessage = (e: MessageEvent) => {
+      const iframeWin = htmlIframeRef.current?.contentWindow;
+      if (!iframeWin || e.source !== iframeWin) return;
+      const msg = e.data;
+      if (!msg || typeof msg !== 'object' || msg.__fsfmStore !== true) return;
+      if (msg.action === 'save' && msg.data && typeof msg.data === 'object') {
+        try {
+          const serialized = JSON.stringify(msg.data);
+          if (serialized.length <= 2 * 1024 * 1024) {
+            localStorage.setItem(htmlStoreKey, serialized);
+          }
+        } catch {
+          // quota exceeded - ignore
+        }
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [isHtml, node?.id, htmlStoreKey]);
+
+  const htmlPreviewSrcDoc = useMemo(() => {
+    if (!isHtml || !node) return '';
+    let initialData = '{}';
+    try {
+      const raw = localStorage.getItem(`fsfm_html_store:${node.id}`);
+      if (raw) {
+        JSON.parse(raw);
+        initialData = raw.replace(/</g, '\\u003c');
+      }
+    } catch {
+      initialData = '{}';
+    }
+    const shim = `<script>(function(){try{var d=${initialData};var s={getItem:function(k){return Object.prototype.hasOwnProperty.call(d,k)?String(d[k]):null;},setItem:function(k,v){d[String(k)]=String(v);try{parent.postMessage({__fsfmStore:true,action:'save',data:d},'*');}catch(_){}},removeItem:function(k){delete d[String(k)];try{parent.postMessage({__fsfmStore:true,action:'save',data:d},'*');}catch(_){}},clear:function(){d={};try{parent.postMessage({__fsfmStore:true,action:'save',data:d},'*');}catch(_){}},key:function(i){var ks=Object.keys(d);return i>=0&&i<ks.length?ks[i]:null;},get length(){return Object.keys(d).length;}};Object.defineProperty(window,'localStorage',{value:s,configurable:true});}catch(_){}})();</script>`;
+    if (/<head[\s>]/i.test(textDraft)) {
+      return textDraft.replace(/<head([^>]*)>/i, `<head$1>${shim}`);
+    }
+    return `${shim}${textDraft}`;
+  }, [isHtml, node?.id, textDraft, htmlReloadKey]);
 
   const exitHtmlFullscreen = () => {
     setHtmlFullscreen(false);
@@ -370,9 +444,89 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
     );
   }
 
+  // Dedicated full-screen 3D GLB/GLTF Model Viewer
+  if (isGlb) {
+    return (
+      <div
+        className="fixed inset-0 z-50 flex flex-col bg-[#0F141D]"
+        role="dialog"
+        aria-modal="true"
+        aria-label={`3D Preview ${node.name}`}
+      >
+        <div className="pt-safe bg-white dark:bg-[#161B22] border-b border-slate-200 dark:border-slate-800 shrink-0">
+          <div className="h-14 px-3 sm:px-4 flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <h2 className="font-display text-[15px] font-semibold text-slate-900 dark:text-white truncate">
+                {node.name}
+              </h2>
+              <p className="text-[12px] font-mono tabular-nums text-slate-500 dark:text-slate-400 truncate">
+                3D Model · {formatBytes(node.size)} · {formatDateExact(node.modifiedAt)}
+              </p>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                onClick={() => onOpenProperties(node)}
+                title="File properties"
+                className="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <Info className="w-4 h-4" />
+              </button>
+              <button
+                onClick={onClose}
+                title="Close preview"
+                className="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        </div>
+        <div className="flex-1 min-h-0 relative">
+          {activeBlob ? (
+            <GlbViewer blob={activeBlob} filename={node.name} />
+          ) : nativeError ? (
+            <div className="h-full flex items-center justify-center p-6 text-sm text-amber-300">
+              {nativeError}
+            </div>
+          ) : (
+            <div className="h-full flex items-center justify-center text-sm text-slate-400">
+              Loading 3D model…
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // Dedicated full-screen CBZ Comic Reader
+  if (isCbz) {
+    return activeBlob ? (
+      <ComicReader
+        blob={activeBlob}
+        filename={node.name}
+        onClose={onClose}
+      />
+    ) : (
+      <div
+        className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-[#0B0E14] text-slate-300 gap-3"
+        role="dialog"
+        aria-modal="true"
+      >
+        <div className="text-sm">{nativeError || 'Opening comic archive…'}</div>
+        <button
+          type="button"
+          onClick={onClose}
+          className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-white"
+        >
+          Close
+        </button>
+      </div>
+    );
+  }
+
   const apkIconUrl = isApk && node.nativePath ? getNativeApkIconUrl(node.nativePath) : null;
 
-  const canShowHexFallback = !isPdf && !isDocx && !isSheet && !editable && !isRasterImage && !isZip && !isApk && category !== 'audio' && category !== 'videos';
+  const canShowHexFallback = !isPdf && !isDocx && !isSheet && !editable && !isRasterImage && !isSvg && !isGlb && !isCbz && !isZip && !isApk && category !== 'audio' && category !== 'videos';
 
   const handleSaveCurrent = () => {
     if (!textDirty) return;
@@ -398,7 +552,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
             </h2>
             <p className="text-[12px] font-mono tabular-nums text-slate-500 dark:text-slate-400 truncate">
               {formatBytes(node.size)}
-              {isRasterImage && imageGallery.length > 1 && currentImgIdx >= 0
+              {isVisualImage && imageGallery.length > 1 && currentImgIdx >= 0
                 ? ` · ${currentImgIdx + 1} / ${imageGallery.length}`
                 : ''}
               {node.dimensions ? ` · ${node.dimensions}` : ''}
@@ -507,8 +661,27 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
               </>
             )}
 
-            {isRasterImage && (
+            {isVisualImage && (
               <>
+                {isSvg && (
+                  <div className="hidden sm:flex items-center gap-0.5 p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 mr-1">
+                    {(['checker', 'white', 'dark'] as const).map((bg) => (
+                      <button
+                        key={bg}
+                        type="button"
+                        onClick={() => setSvgBg(bg)}
+                        title={`${bg} background`}
+                        className={`px-2 py-1 rounded-md text-[11px] font-medium capitalize ${
+                          svgBg === bg
+                            ? 'bg-white dark:bg-[#161B22] text-slate-900 dark:text-white shadow-xs'
+                            : 'text-slate-500 dark:text-slate-400'
+                        }`}
+                      >
+                        {bg === 'checker' ? 'Grid' : bg}
+                      </button>
+                    ))}
+                  </div>
+                )}
                 <button
                   onClick={() =>
                     setZoom((z) => {
@@ -638,8 +811,8 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
             />
           )}
 
-          {/* 4. Raster Image Viewer with Pinch, Double-Tap, Drag Pan & Wheel Zoom */}
-          {isRasterImage && (
+          {/* 4. Raster & SVG Image Viewer with Pinch, Double-Tap, Drag Pan, Swipe & Wheel Zoom */}
+          {isVisualImage && (
             <div
               className={`w-full h-full min-h-[420px] flex items-center justify-center p-4 sm:p-6 relative overflow-hidden select-none touch-none ${
                 zoom > 1 ? (isDragging ? 'cursor-grabbing' : 'cursor-grab') : 'cursor-zoom-in'
@@ -775,24 +948,67 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
                 setIsDragging(false);
               }}
             >
-              {previewUrl ? (
-                <img
-                  src={previewUrl}
-                  alt={node.name}
-                  draggable={false}
-                  referrerPolicy="no-referrer"
-                  style={{
-                    transform: `translate(${pan.x + swipeOffsetX}px, ${pan.y}px) scale(${zoom}) rotate(${rotation}deg)`,
-                    transition:
-                      isDragging || pinchRef.current || swipeRef.current?.locked === 'x'
-                        ? 'none'
-                        : 'transform 180ms cubic-bezier(0.16, 1, 0.3, 1)',
-                  }}
-                  className="max-w-full max-h-[78vh] object-contain rounded-lg shadow-sm pointer-events-none select-none"
-                />
-              ) : (
-                <div className="text-sm text-slate-500 dark:text-slate-400">
-                  Preview unavailable for this image file.
+              {(() => {
+                const imgSrc = isSvg ? svgBlobUrl || previewUrl : previewUrl;
+                const svgBgStyle =
+                  isSvg && svgBg === 'checker'
+                    ? {
+                        backgroundImage:
+                          'linear-gradient(45deg, #cbd5e1 25%, transparent 25%), linear-gradient(-45deg, #cbd5e1 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #cbd5e1 75%), linear-gradient(-45deg, transparent 75%, #cbd5e1 75%)',
+                        backgroundSize: '16px 16px',
+                        backgroundPosition: '0 0, 0 8px, 8px -8px, -8px 0px',
+                        backgroundColor: '#f1f5f9',
+                      }
+                    : isSvg && svgBg === 'white'
+                      ? { backgroundColor: '#ffffff' }
+                      : isSvg && svgBg === 'dark'
+                        ? { backgroundColor: '#0f172a' }
+                        : undefined;
+                return imgSrc ? (
+                  <div
+                    style={{
+                      transform: `translate(${pan.x + swipeOffsetX}px, ${pan.y}px) scale(${zoom}) rotate(${rotation}deg)`,
+                      transition:
+                        isDragging || pinchRef.current || swipeRef.current?.locked === 'x'
+                          ? 'none'
+                          : 'transform 180ms cubic-bezier(0.16, 1, 0.3, 1)',
+                      ...svgBgStyle,
+                    }}
+                    className={`flex items-center justify-center pointer-events-none select-none ${
+                      isSvg ? 'p-4 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm min-w-[200px] min-h-[200px]' : ''
+                    }`}
+                  >
+                    <img
+                      src={imgSrc}
+                      alt={node.name}
+                      draggable={false}
+                      referrerPolicy="no-referrer"
+                      className={`max-w-full max-h-[76vh] object-contain ${
+                        isSvg ? 'min-w-[160px] min-h-[160px]' : 'rounded-lg shadow-sm'
+                      }`}
+                    />
+                  </div>
+                ) : (
+                  <div className="text-sm text-slate-500 dark:text-slate-400">
+                    Preview unavailable for this image file.
+                  </div>
+                );
+              })()}
+
+              {isSvg && (
+                <div className="sm:hidden absolute bottom-4 left-1/2 -translate-x-1/2 flex items-center gap-1 p-1 rounded-lg bg-white/95 dark:bg-slate-900/95 border border-slate-200 dark:border-slate-700 shadow-md">
+                  {(['checker', 'white', 'dark'] as const).map((bg) => (
+                    <button
+                      key={bg}
+                      type="button"
+                      onClick={() => setSvgBg(bg)}
+                      className={`px-2.5 py-1 rounded text-[11px] font-medium capitalize ${
+                        svgBg === bg ? 'bg-blue-600 text-white' : 'text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      {bg === 'checker' ? 'Grid' : bg}
+                    </button>
+                  ))}
                 </div>
               )}
 
@@ -814,18 +1030,6 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
                   <ChevronRight className="w-5 h-5" />
                 </button>
               )}
-            </div>
-          )}
-
-          {/* 5. SVG Visual Preview */}
-          {isSvg && viewMode === 'preview' && (
-            <div className="w-full h-full min-h-[420px] flex items-center justify-center p-8">
-              <iframe
-                title={node.name}
-                sandbox=""
-                srcDoc={`<!doctype html><html><body style="margin:0;display:flex;align-items:center;justify-content:center;min-height:100vh;background:transparent;">${textDraft}</body></html>`}
-                className="w-full h-[65vh] border border-slate-200 dark:border-slate-800 rounded-xl bg-white"
-              />
             </div>
           )}
 
@@ -855,10 +1059,11 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
                 </div>
               ) : (
                 <iframe
+                  ref={htmlIframeRef}
                   key={`${node.id}-${htmlReloadKey}`}
                   title={`Preview ${node.name}`}
                   sandbox="allow-scripts allow-forms allow-modals allow-downloads allow-pointer-lock"
-                  srcDoc={textDraft}
+                  srcDoc={htmlPreviewSrcDoc}
                   className="w-full h-full flex-1 min-h-[460px] border-0 bg-white"
                 />
               )}
@@ -989,18 +1194,6 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
                                 <span className="font-mono tabular-nums text-[12px] text-slate-400">
                                   {formatBytes(entry.size)}
                                 </span>
-                              )}
-                              {isApkEntry && (
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    handleInstallZippedApk();
-                                  }}
-                                  className="px-2.5 py-1 rounded-md text-[11.5px] font-semibold bg-emerald-600 text-white hover:bg-emerald-700"
-                                >
-                                  Install
-                                </button>
                               )}
                             </div>
                           </div>

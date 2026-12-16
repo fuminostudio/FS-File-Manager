@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import JSZip from 'jszip';
 import {
   AudioLines,
@@ -15,15 +15,25 @@ import {
   ShieldCheck,
   Trash2,
 } from 'lucide-react';
-import { FileNode } from '../types/fs';
-import { buildNodePath, formatBytes } from '../utils/format';
+import { FileNode, StorageVolumeInfo } from '../types/fs';
+import { buildNodePath, detectCategory, formatBytes, getExtension } from '../utils/format';
+import { InAppFilePickerModal, resolveNodeToFile } from './InAppFilePickerModal';
 
 export type ToolId = 'image' | 'audio' | 'hash' | 'duplicates' | 'text' | 'html2apk';
 
+export interface DroppedToolFile {
+  file: File;
+  toolId?: ToolId;
+  seq: number;
+}
+
 interface ToolsHubProps {
   initialTool?: ToolId;
+  droppedFile?: DroppedToolFile | null;
   nodes: FileNode[];
   nodesById: Record<string, FileNode>;
+  volumes: StorageVolumeInfo[];
+  onLoadFolder?: (folder: FileNode) => void;
   onSaveConvertedFile: (fileName: string, blob: Blob) => Promise<void>;
   onOpenFolder: (folderId: string) => void;
   onDeleteNodes: (ids: string[]) => void;
@@ -139,32 +149,127 @@ function bufToHex(buf: ArrayBuffer): string {
     .join('');
 }
 
+function detectToolForFile(file: File): ToolId {
+  const ext = getExtension(file.name);
+  if (ext === 'html' || ext === 'htm' || ext === 'xhtml') return 'html2apk';
+  const cat = detectCategory(file.name, file.type);
+  if (cat === 'images') return 'image';
+  if (cat === 'audio') return 'audio';
+  if (
+    ['txt', 'json', 'csv', 'tsv', 'md', 'xml', 'yaml', 'yml', 'log', 'ini', 'js', 'ts', 'css'].includes(ext)
+  ) {
+    return 'text';
+  }
+  return 'hash';
+}
+
 export const ToolsHub: React.FC<ToolsHubProps> = ({
   initialTool = 'image',
+  droppedFile,
   nodes,
   nodesById,
+  volumes,
+  onLoadFolder,
   onSaveConvertedFile,
   onOpenFolder,
   onDeleteNodes,
   onNotify,
 }) => {
   const [activeTool, setActiveTool] = useState<ToolId>(initialTool);
+  const [incomingByTool, setIncomingByTool] = useState<{
+    toolId: ToolId;
+    file: File;
+    seq: number;
+  } | null>(null);
+  const [dragOverTool, setDragOverTool] = useState<ToolId | null>(null);
+  const localSeqRef = React.useRef(1000);
+
+  useEffect(() => {
+    setActiveTool(initialTool);
+  }, [initialTool]);
+
+  useEffect(() => {
+    if (!droppedFile) return;
+    const target = droppedFile.toolId || detectToolForFile(droppedFile.file);
+    setActiveTool(target);
+    setIncomingByTool({ toolId: target, file: droppedFile.file, seq: droppedFile.seq });
+  }, [droppedFile?.seq]);
+
+  const dispatchFileToTool = (targetTool: ToolId, file: File) => {
+    const tool = targetTool === 'duplicates' ? 'hash' : targetTool;
+    setActiveTool(tool);
+    localSeqRef.current += 1;
+    setIncomingByTool({ toolId: tool, file, seq: localSeqRef.current });
+    const label = TOOL_TABS.find((t) => t.id === tool)?.label || 'Tool';
+    onNotify(`Loaded "${file.name}" into ${label}`);
+  };
+
+  const handleToolCardDrop = async (targetTool: ToolId, e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setDragOverTool(null);
+    const osFile = e.dataTransfer.files?.[0];
+    if (osFile) {
+      dispatchFileToTool(targetTool, osFile);
+      return;
+    }
+    const rawIds = e.dataTransfer.getData('application/x-exfm-nodes');
+    if (rawIds) {
+      try {
+        const ids = JSON.parse(rawIds) as string[];
+        const node = ids.map((id) => nodesById[id]).find((n) => n && n.kind === 'file');
+        if (node) {
+          const resolved = await resolveNodeToFile(node);
+          if (resolved) dispatchFileToTool(targetTool, resolved);
+          else onNotify('Could not read dropped file');
+        }
+      } catch {
+        // ignore invalid payload
+      }
+    }
+  };
+
+  const pickerBaseProps = { nodes, nodesById, volumes, onLoadFolder, onNotify };
 
   return (
     <div className="max-w-[1040px] mx-auto px-3 sm:px-5 py-4 space-y-4">
-      {/* Tool Selector Strip */}
+      {/* Tool Selector Strip (each tool card also accepts dropped files) */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
         {TOOL_TABS.map((t) => {
           const active = activeTool === t.id;
+          const isOver = dragOverTool === t.id;
+          const canDrop = t.id !== 'duplicates';
           return (
             <button
               key={t.id}
               type="button"
               onClick={() => setActiveTool(t.id)}
-              className={`text-left p-3 rounded-xl border transition-colors ${
-                active
-                  ? 'border-[#1D6FD8] bg-blue-50/70 dark:bg-blue-500/15'
-                  : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161B22] hover:border-slate-300 dark:hover:border-slate-700'
+              onDragOver={
+                canDrop
+                  ? (e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      e.dataTransfer.dropEffect = 'copy';
+                      if (dragOverTool !== t.id) setDragOverTool(t.id);
+                    }
+                  : undefined
+              }
+              onDragLeave={
+                canDrop
+                  ? (e) => {
+                      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                        setDragOverTool((cur) => (cur === t.id ? null : cur));
+                      }
+                    }
+                  : undefined
+              }
+              onDrop={canDrop ? (e) => handleToolCardDrop(t.id, e) : undefined}
+              className={`text-left p-3 rounded-xl border transition-all ${
+                isOver
+                  ? 'border-[#1D6FD8] ring-2 ring-blue-500/40 bg-blue-50 dark:bg-blue-500/25 scale-[1.02]'
+                  : active
+                    ? 'border-[#1D6FD8] bg-blue-50/70 dark:bg-blue-500/15'
+                    : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161B22] hover:border-slate-300 dark:hover:border-slate-700'
               }`}
             >
               <t.Icon className={`w-5 h-5 ${t.colorCls}`} />
@@ -180,12 +285,28 @@ export const ToolsHub: React.FC<ToolsHubProps> = ({
       </div>
 
       {activeTool === 'image' && (
-        <ImageConverterTool onSave={onSaveConvertedFile} onNotify={onNotify} />
+        <ImageConverterTool
+          onSave={onSaveConvertedFile}
+          onNotify={onNotify}
+          pickerBaseProps={pickerBaseProps}
+          incomingFile={incomingByTool?.toolId === 'image' ? incomingByTool : null}
+        />
       )}
       {activeTool === 'audio' && (
-        <AudioConverterTool onSave={onSaveConvertedFile} onNotify={onNotify} />
+        <AudioConverterTool
+          onSave={onSaveConvertedFile}
+          onNotify={onNotify}
+          pickerBaseProps={pickerBaseProps}
+          incomingFile={incomingByTool?.toolId === 'audio' ? incomingByTool : null}
+        />
       )}
-      {activeTool === 'hash' && <HashTool onNotify={onNotify} />}
+      {activeTool === 'hash' && (
+        <HashTool
+          onNotify={onNotify}
+          pickerBaseProps={pickerBaseProps}
+          incomingFile={incomingByTool?.toolId === 'hash' ? incomingByTool : null}
+        />
+      )}
       {activeTool === 'duplicates' && (
         <DuplicateFinderTool
           nodes={nodes}
@@ -195,21 +316,45 @@ export const ToolsHub: React.FC<ToolsHubProps> = ({
         />
       )}
       {activeTool === 'text' && (
-        <TextUtilityTool onSave={onSaveConvertedFile} onNotify={onNotify} />
+        <TextUtilityTool
+          onSave={onSaveConvertedFile}
+          onNotify={onNotify}
+          incomingFile={incomingByTool?.toolId === 'text' ? incomingByTool : null}
+        />
       )}
       {activeTool === 'html2apk' && (
-        <HtmlToApkTool onSave={onSaveConvertedFile} onNotify={onNotify} />
+        <HtmlToApkTool
+          onSave={onSaveConvertedFile}
+          onNotify={onNotify}
+          pickerBaseProps={pickerBaseProps}
+          incomingFile={incomingByTool?.toolId === 'html2apk' ? incomingByTool : null}
+        />
       )}
     </div>
   );
 };
 
+interface PickerBaseProps {
+  nodes: FileNode[];
+  nodesById: Record<string, FileNode>;
+  volumes: StorageVolumeInfo[];
+  onLoadFolder?: (folder: FileNode) => void;
+  onNotify: (msg: string) => void;
+}
+
+interface IncomingFileProp {
+  file: File;
+  seq: number;
+}
+
 /* ---------- 1. Image Converter ---------- */
 const ImageConverterTool: React.FC<{
   onSave: (name: string, blob: Blob) => Promise<void>;
   onNotify: (msg: string) => void;
-}> = ({ onSave, onNotify }) => {
-  const inputRef = useRef<HTMLInputElement>(null);
+  pickerBaseProps: PickerBaseProps;
+  incomingFile?: IncomingFileProp | null;
+}> = ({ onSave, onNotify, pickerBaseProps, incomingFile }) => {
+  const [pickerOpen, setPickerOpen] = useState(false);
   const [srcFile, setSrcFile] = useState<File | null>(null);
   const [srcPreview, setSrcPreview] = useState<string | null>(null);
   const [dims, setDims] = useState<{ w: number; h: number } | null>(null);
@@ -234,6 +379,10 @@ const ImageConverterTool: React.FC<{
     img.onload = () => setDims({ w: img.naturalWidth, h: img.naturalHeight });
     img.src = url;
   };
+
+  useEffect(() => {
+    if (incomingFile) handlePick(incomingFile.file);
+  }, [incomingFile?.seq]);
 
   const handleConvert = async () => {
     if (!srcFile || !srcPreview) return;
@@ -289,20 +438,21 @@ const ImageConverterTool: React.FC<{
         </div>
         <button
           type="button"
-          onClick={() => inputRef.current?.click()}
+          onClick={() => setPickerOpen(true)}
           className="px-4 py-2 rounded-xl text-[13px] font-semibold bg-[#1D6FD8] text-white hover:bg-blue-700"
         >
           Choose Image
         </button>
-        <input
-          ref={inputRef}
-          type="file"
-          accept="image/*"
-          className="hidden"
-          onChange={(e) => {
-            handlePick(e.target.files?.[0]);
-            e.target.value = '';
+        <InAppFilePickerModal
+          open={pickerOpen}
+          title="Choose Image from Storage"
+          {...pickerBaseProps}
+          acceptCategory="images"
+          onSelect={(_node, file) => {
+            setPickerOpen(false);
+            handlePick(file);
           }}
+          onClose={() => setPickerOpen(false)}
         />
       </div>
 
@@ -440,8 +590,10 @@ const ImageConverterTool: React.FC<{
 const AudioConverterTool: React.FC<{
   onSave: (name: string, blob: Blob) => Promise<void>;
   onNotify: (msg: string) => void;
-}> = ({ onSave, onNotify }) => {
-  const inputRef = useRef<HTMLInputElement>(null);
+  pickerBaseProps: PickerBaseProps;
+  incomingFile?: IncomingFileProp | null;
+}> = ({ onSave, onNotify, pickerBaseProps, incomingFile }) => {
+  const [pickerOpen, setPickerOpen] = useState(false);
   const [srcFile, setSrcFile] = useState<File | null>(null);
   const [duration, setDuration] = useState(0);
   const [decoded, setDecoded] = useState<AudioBuffer | null>(null);
@@ -481,6 +633,10 @@ const AudioConverterTool: React.FC<{
       setBusy(false);
     }
   };
+
+  useEffect(() => {
+    if (incomingFile) handlePick(incomingFile.file);
+  }, [incomingFile?.seq]);
 
   const handleExport = () => {
     if (!decoded || !srcFile) return;
@@ -526,20 +682,21 @@ const AudioConverterTool: React.FC<{
         </div>
         <button
           type="button"
-          onClick={() => inputRef.current?.click()}
+          onClick={() => setPickerOpen(true)}
           className="px-4 py-2 rounded-xl text-[13px] font-semibold bg-[#1D6FD8] text-white hover:bg-blue-700"
         >
           Choose Audio
         </button>
-        <input
-          ref={inputRef}
-          type="file"
-          accept="audio/*"
-          className="hidden"
-          onChange={(e) => {
-            handlePick(e.target.files?.[0]);
-            e.target.value = '';
+        <InAppFilePickerModal
+          open={pickerOpen}
+          title="Choose Audio from Storage"
+          {...pickerBaseProps}
+          acceptCategory="audio"
+          onSelect={(_node, file) => {
+            setPickerOpen(false);
+            handlePick(file);
           }}
+          onClose={() => setPickerOpen(false)}
         />
       </div>
 
@@ -650,8 +807,12 @@ const AudioConverterTool: React.FC<{
 };
 
 /* ---------- 3. Checksum / Hash Verifier ---------- */
-const HashTool: React.FC<{ onNotify: (msg: string) => void }> = ({ onNotify }) => {
-  const inputRef = useRef<HTMLInputElement>(null);
+const HashTool: React.FC<{
+  onNotify: (msg: string) => void;
+  pickerBaseProps: PickerBaseProps;
+  incomingFile?: IncomingFileProp | null;
+}> = ({ onNotify, pickerBaseProps, incomingFile }) => {
+  const [pickerOpen, setPickerOpen] = useState(false);
   const [fileName, setFileName] = useState<string | null>(null);
   const [fileSize, setFileSize] = useState(0);
   const [hashes, setHashes] = useState<{ sha1: string; sha256: string; sha512: string } | null>(
@@ -680,6 +841,10 @@ const HashTool: React.FC<{ onNotify: (msg: string) => void }> = ({ onNotify }) =
     }
   };
 
+  useEffect(() => {
+    if (incomingFile) handleFile(incomingFile.file);
+  }, [incomingFile?.seq]);
+
   const normalizedCompare = compare.trim().toLowerCase();
   const matchAlgo =
     normalizedCompare && hashes
@@ -705,19 +870,20 @@ const HashTool: React.FC<{ onNotify: (msg: string) => void }> = ({ onNotify }) =
         </div>
         <button
           type="button"
-          onClick={() => inputRef.current?.click()}
+          onClick={() => setPickerOpen(true)}
           className="px-4 py-2 rounded-xl text-[13px] font-semibold bg-[#1D6FD8] text-white hover:bg-blue-700"
         >
           Pick File
         </button>
-        <input
-          ref={inputRef}
-          type="file"
-          className="hidden"
-          onChange={(e) => {
-            handleFile(e.target.files?.[0]);
-            e.target.value = '';
+        <InAppFilePickerModal
+          open={pickerOpen}
+          title="Pick File to Hash"
+          {...pickerBaseProps}
+          onSelect={(_node, file) => {
+            setPickerOpen(false);
+            handleFile(file);
           }}
+          onClose={() => setPickerOpen(false)}
         />
       </div>
 
@@ -900,9 +1066,18 @@ const DuplicateFinderTool: React.FC<{
 const TextUtilityTool: React.FC<{
   onSave: (name: string, blob: Blob) => Promise<void>;
   onNotify: (msg: string) => void;
-}> = ({ onSave, onNotify }) => {
+  incomingFile?: IncomingFileProp | null;
+}> = ({ onSave, onNotify, incomingFile }) => {
   const [input, setInput] = useState('');
   const [output, setOutput] = useState('');
+
+  useEffect(() => {
+    if (!incomingFile) return;
+    incomingFile.file.text().then((txt) => {
+      setInput(txt);
+      setOutput('');
+    });
+  }, [incomingFile?.seq]);
 
   const run = (fn: () => string) => {
     try {
@@ -1059,9 +1234,11 @@ async function resizeImageToPngBytes(dataUrl: string, size: number): Promise<Uin
 const HtmlToApkTool: React.FC<{
   onSave: (name: string, blob: Blob) => Promise<void>;
   onNotify: (msg: string) => void;
-}> = ({ onSave, onNotify }) => {
-  const htmlInputRef = useRef<HTMLInputElement>(null);
-  const iconInputRef = useRef<HTMLInputElement>(null);
+  pickerBaseProps: PickerBaseProps;
+  incomingFile?: IncomingFileProp | null;
+}> = ({ onSave, onNotify, pickerBaseProps, incomingFile }) => {
+  const [htmlPickerOpen, setHtmlPickerOpen] = useState(false);
+  const [iconPickerOpen, setIconPickerOpen] = useState(false);
   const [appName, setAppName] = useState('My HTML App');
   const [packageName, setPackageName] = useState('com.example.myhtmlapp');
   const [versionName, setVersionName] = useState('1.0.0');
@@ -1096,6 +1273,15 @@ const HtmlToApkTool: React.FC<{
     setOutBlob(null);
     onNotify(`Loaded ${file.name}`);
   };
+
+  useEffect(() => {
+    if (!incomingFile) return;
+    if (incomingFile.file.type.startsWith('image/')) {
+      handlePickIcon(incomingFile.file);
+    } else {
+      handlePickHtml(incomingFile.file);
+    }
+  }, [incomingFile?.seq]);
 
   const handlePickIcon = (file?: File) => {
     if (!file) return;
@@ -1350,21 +1536,22 @@ Because the workflow caches \`~/.android/debug.keystore\`, future pushes update 
         </div>
         <button
           type="button"
-          onClick={() => htmlInputRef.current?.click()}
+          onClick={() => setHtmlPickerOpen(true)}
           className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-[13px] font-semibold bg-[#1D6FD8] text-white hover:bg-blue-700"
         >
           <FileCode2 className="w-4 h-4" />
           <span>Load .html</span>
         </button>
-        <input
-          ref={htmlInputRef}
-          type="file"
-          accept=".html,.htm,text/html"
-          className="hidden"
-          onChange={(e) => {
-            handlePickHtml(e.target.files?.[0]);
-            e.target.value = '';
+        <InAppFilePickerModal
+          open={htmlPickerOpen}
+          title="Choose HTML File"
+          {...pickerBaseProps}
+          acceptExtensions={['html', 'htm', 'xhtml']}
+          onSelect={(_node, file) => {
+            setHtmlPickerOpen(false);
+            handlePickHtml(file);
           }}
+          onClose={() => setHtmlPickerOpen(false)}
         />
       </div>
 
@@ -1448,22 +1635,23 @@ Because the workflow caches \`~/.android/debug.keystore\`, future pushes update 
           <div className="space-y-1">
             <button
               type="button"
-              onClick={() => iconInputRef.current?.click()}
+              onClick={() => setIconPickerOpen(true)}
               className="px-3 py-1.5 rounded-lg text-[12px] font-medium bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200"
             >
               {iconDataUrl ? 'Change App Icon' : 'Choose App Icon'}
             </button>
             <div className="text-[11px] text-slate-400">Auto-resized to mdpi–xxxhdpi PNGs</div>
           </div>
-          <input
-            ref={iconInputRef}
-            type="file"
-            accept="image/*"
-            className="hidden"
-            onChange={(e) => {
-              handlePickIcon(e.target.files?.[0]);
-              e.target.value = '';
+          <InAppFilePickerModal
+            open={iconPickerOpen}
+            title="Choose App Icon Image"
+            {...pickerBaseProps}
+            acceptCategory="images"
+            onSelect={(_node, file) => {
+              setIconPickerOpen(false);
+              handlePickIcon(file);
             }}
+            onClose={() => setIconPickerOpen(false)}
           />
         </div>
 

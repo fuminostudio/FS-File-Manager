@@ -76,7 +76,8 @@ export type NavSection =
   | 'trash'
   | 'analyzer'
   | 'apps'
-  | 'tools';
+  | 'tools'
+  | 'retro';
 
 export type ViewMode = 'list' | 'grid';
 export type ItemSize = 'sm' | 'md' | 'lg';

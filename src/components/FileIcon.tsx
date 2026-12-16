@@ -195,13 +195,25 @@ export function useNodePreviewUrl(node: FileNode | null, maxNativeBytes = 4 * 10
     }
 
     if (!node.hasBlob) {
+      if (getExtension(node.name) === 'svg' && typeof node.textContent === 'string' && node.textContent.trim()) {
+        const blob = new Blob([node.textContent], { type: 'image/svg+xml' });
+        objectUrl = URL.createObjectURL(blob);
+        setUrl(objectUrl);
+        return () => {
+          if (objectUrl) URL.revokeObjectURL(objectUrl);
+        };
+      }
       setUrl(null);
       return;
     }
 
     getBlob(node.id).then((blob) => {
       if (cancelled || !blob) return;
-      objectUrl = URL.createObjectURL(blob);
+      const typed =
+        getExtension(node.name) === 'svg' && blob.type !== 'image/svg+xml'
+          ? new Blob([blob], { type: 'image/svg+xml' })
+          : blob;
+      objectUrl = URL.createObjectURL(typed);
       setUrl(objectUrl);
     });
 
@@ -209,7 +221,7 @@ export function useNodePreviewUrl(node: FileNode | null, maxNativeBytes = 4 * 10
       cancelled = true;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [node?.id, node?.nativePath, node?.size, node?.previewUrl, node?.hasBlob, node?.category, node?.name, node?.mimeType, maxNativeBytes]);
+  }, [node?.id, node?.nativePath, node?.size, node?.previewUrl, node?.hasBlob, node?.textContent, node?.category, node?.name, node?.mimeType, maxNativeBytes]);
 
   return url;
 }
@@ -252,6 +264,9 @@ type EsIconKind =
   | 'db'
   | 'font'
   | 'ebook'
+  | 'model3d'
+  | 'comic'
+  | 'rom'
   | 'generic';
 
 const ES_ICON_THEME: Record<EsIconKind, { body: string; fold: string; badge: string; label?: string }> = {
@@ -270,6 +285,9 @@ const ES_ICON_THEME: Record<EsIconKind, { body: string; fold: string; badge: str
   db: { body: '#0D9488', fold: '#99F6E4', badge: '#0F766E', label: 'DB' },
   font: { body: '#6366F1', fold: '#C7D2FE', badge: '#4338CA', label: 'Aa' },
   ebook: { body: '#0891B2', fold: '#A5F3FC', badge: '#0E7490', label: 'BOOK' },
+  model3d: { body: '#06B6D4', fold: '#A5F3FC', badge: '#0E7490', label: '3D' },
+  comic: { body: '#EC4899', fold: '#FBCFE8', badge: '#BE185D', label: 'CBZ' },
+  rom: { body: '#7C3AED', fold: '#DDD6FE', badge: '#5B21B6', label: 'ROM' },
   generic: { body: '#64748B', fold: '#CBD5E1', badge: '#475569' },
 };
 
@@ -284,8 +302,8 @@ const EsFileGlyph: React.FC<{
   const labelText =
     kind === 'word' || kind === 'excel' || kind === 'ppt' || kind === 'font'
       ? theme.label
-      : kind === 'pdf' || kind === 'html' || kind === 'db' || kind === 'ebook'
-        ? theme.label
+      : kind === 'pdf' || kind === 'html' || kind === 'db' || kind === 'ebook' || kind === 'model3d' || kind === 'comic' || kind === 'rom'
+        ? (kind === 'rom' && shortExt ? shortExt : kind === 'model3d' && shortExt ? shortExt : theme.label)
         : kind === 'generic' && shortExt
           ? shortExt
           : '';
@@ -422,7 +440,7 @@ const EsFileGlyph: React.FC<{
         </text>
       )}
 
-      {(kind === 'pdf' || kind === 'html' || kind === 'db' || kind === 'ebook') && (
+      {(kind === 'pdf' || kind === 'html' || kind === 'db' || kind === 'ebook' || kind === 'model3d' || kind === 'comic' || kind === 'rom') && (
         <>
           <rect x="11" y="21" width="19" height="9.5" rx="2.5" fill={theme.badge} />
           <text
@@ -472,6 +490,9 @@ const SIZE_CLASSES = {
 };
 
 function resolveEsIconKind(category: string, ext: string): EsIconKind {
+  if (['glb', 'gltf'].includes(ext)) return 'model3d';
+  if (['cbz', 'cbr'].includes(ext)) return 'comic';
+  if (['nes', 'unf', 'fds', 'sfc', 'smc', 'gb', 'gbc', 'gba', 'md', 'gen', 'n64', 'z64', 'v64', 'a26', 'nds', 'psp'].includes(ext)) return 'rom';
   if (category === 'images') return 'image';
   if (category === 'audio') return 'audio';
   if (category === 'videos') return 'video';
@@ -533,9 +554,12 @@ export const FileIcon: React.FC<FileIconProps> = ({
   }
 
   if (showThumbnail && category === 'images' && previewUrl && !imgFailed) {
+    const isSvgThumb = ext === 'svg';
     return (
       <div
-        className={`${cls.box} ${size === 'lg' ? 'h-16 sm:h-24 rounded-lg' : 'rounded-md'} overflow-hidden shrink-0 bg-slate-100 dark:bg-slate-800`}
+        className={`${cls.box} ${size === 'lg' ? 'h-16 sm:h-24 rounded-lg' : 'rounded-md'} overflow-hidden shrink-0 ${
+          isSvgThumb ? 'bg-white dark:bg-slate-800 border border-slate-200/70 dark:border-slate-700/70' : 'bg-slate-100 dark:bg-slate-800'
+        }`}
       >
         <img
           src={previewUrl}
@@ -544,7 +568,7 @@ export const FileIcon: React.FC<FileIconProps> = ({
           loading="lazy"
           decoding="async"
           onError={() => setImgFailed(true)}
-          className="w-full h-full object-cover"
+          className={`w-full h-full ${isSvgThumb ? 'object-contain p-1' : 'object-cover'}`}
         />
       </div>
     );

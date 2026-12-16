@@ -409,7 +409,7 @@ export const ZipBrowserModal: React.FC<ZipBrowserModalProps> = ({
     }
 
     const isHtml = ext === 'html' || ext === 'htm' || ext === 'xhtml';
-    const isImage = cat === 'images' && ext !== 'svg';
+    const isImage = cat === 'images' || ext === 'svg';
     const isVideo = cat === 'videos';
     const isAudio = cat === 'audio';
     const fakeNode: FileNode = {
@@ -437,7 +437,8 @@ export const ZipBrowserModal: React.FC<ZipBrowserModalProps> = ({
         if (!zFile) throw new Error('Entry not found in archive');
         if (isImage || isVideo || isAudio) {
           const blob = await zFile.async('blob');
-          const typedBlob = new Blob([blob], { type: mime || 'application/octet-stream' });
+          const resolvedMime = ext === 'svg' ? 'image/svg+xml' : mime || 'application/octet-stream';
+          const typedBlob = new Blob([blob], { type: resolvedMime });
           const url = URL.createObjectURL(typedBlob);
           objectUrlRef.current = url;
           setPreview({
@@ -865,12 +866,6 @@ export const ZipBrowserModal: React.FC<ZipBrowserModalProps> = ({
                           : formatBytes(row.size)}
                     </div>
                   </div>
-                  {isApk && selectedPaths.size === 0 && (
-                    <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-emerald-600 text-white text-[11px] font-semibold shrink-0">
-                      <Package className="w-3 h-3" />
-                      Install
-                    </span>
-                  )}
                   <button
                     type="button"
                     aria-label={`Select ${row.name}`}

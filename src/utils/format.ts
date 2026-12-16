@@ -27,7 +27,7 @@ export const KNOWN_ZIP_EXTENSIONS = new Set([
 export const BROWSABLE_ZIP_EXTENSIONS = new Set([
   'zip', 'zipx', 'jar', 'war', 'ear', 'aar', 'whl',
   'mcpack', 'mcaddon', 'mcworld', 'mctemplate',
-  'cbz', 'epub', 'kmz', 'crx', 'xpi', 'ipa', 'pk3', 'pk4',
+  'epub', 'kmz', 'crx', 'xpi', 'ipa', 'pk3', 'pk4',
   'xapk', 'apkm', 'apks', 'theme',
 ]);
 
@@ -198,6 +198,36 @@ export function isPdfFile(node: FileNode): boolean {
   return ext === 'pdf' || node.mimeType === 'application/pdf';
 }
 
+export function isGlbFile(node: FileNode): boolean {
+  const ext = getExtension(node.name);
+  return ext === 'glb' || ext === 'gltf' || node.mimeType === 'model/gltf-binary' || node.mimeType === 'model/gltf+json';
+}
+
+export function isCbzFile(node: FileNode): boolean {
+  const ext = getExtension(node.name);
+  return ext === 'cbz' || node.mimeType === 'application/vnd.comicbook+zip' || node.mimeType === 'application/x-cbz';
+}
+
+export function isSvgFile(node: FileNode): boolean {
+  const ext = getExtension(node.name);
+  return ext === 'svg' || node.mimeType === 'image/svg+xml';
+}
+
+export const ROM_EXTENSIONS = new Set([
+  'nes', 'unf', 'fds',
+  'sfc', 'smc', 'fig',
+  'gb', 'gbc', 'gba', 'agb',
+  'md', 'gen', 'smd', 'gg', 'sms',
+  'n64', 'z64', 'v64',
+  'a26', 'a78', 'lnx',
+  'iso', 'cue', 'chd', 'pbp', 'cso',
+  'nds', 'psp',
+]);
+
+export function isRomFile(node: FileNode): boolean {
+  return ROM_EXTENSIONS.has(getExtension(node.name));
+}
+
 export function getLanguageLabel(name: string): string {
   const ext = getEffectiveExtension(name);
   const labels: Record<string, string> = {
@@ -262,6 +292,20 @@ export function inferMimeType(name: string): string {
     apk: 'application/vnd.android.package-archive',
     docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
     xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    glb: 'model/gltf-binary',
+    gltf: 'model/gltf+json',
+    cbz: 'application/vnd.comicbook+zip',
+    cbr: 'application/vnd.comicbook-rar',
+    nes: 'application/x-nes-rom',
+    sfc: 'application/x-snes-rom',
+    smc: 'application/x-snes-rom',
+    gb: 'application/x-gameboy-rom',
+    gbc: 'application/x-gameboy-color-rom',
+    gba: 'application/x-gba-rom',
+    gen: 'application/x-genesis-rom',
+    n64: 'application/x-n64-rom',
+    z64: 'application/x-n64-rom',
+    a26: 'application/x-atari-2600-rom',
   };
   return map[ext] || 'application/octet-stream';
 }

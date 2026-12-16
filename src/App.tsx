@@ -14,6 +14,7 @@ import {
   FolderDown,
   FolderInput,
   FolderPlus,
+  Gamepad2,
   HardDrive,
   Home,
   Image as ImageIcon,
@@ -81,7 +82,9 @@ import { StorageAnalyzer } from './components/StorageAnalyzer';
 import { PreviewModal } from './components/PreviewModal';
 import { ViewOptionsModal } from './components/ViewOptionsModal';
 import { AppsViewer } from './components/AppsViewer';
-import { ToolId, ToolsHub } from './components/ToolsHub';
+import { DroppedToolFile, ToolId, ToolsHub } from './components/ToolsHub';
+import { resolveNodeToFile } from './components/InAppFilePickerModal';
+import { RetroEmulator } from './components/RetroEmulator';
 import { ZipBrowserModal } from './components/ZipBrowserModal';
 import { FolderAnalyzerModal } from './components/FolderAnalyzerModal';
 import { ApkInstallModal, ApkPromptTarget } from './components/ApkInstallModal';
@@ -239,8 +242,9 @@ export default function App() {
   );
   const isNativeMode = isNativeAndroid && nativeHasPermission && isNativeFsAvailable() && nativeVolumes.length > 0;
   const activeVolumes = isNativeMode ? nativeVolumes : VOLUMES;
+  const hasSdCard = activeVolumes.some((v) => v.id === 'sdcard');
   const primaryRootId = activeVolumes[0]?.rootId || 'root-internal';
-  const secondaryRootId = activeVolumes[1]?.rootId || primaryRootId;
+  const secondaryRootId = activeVolumes.find((v) => v.id === 'sdcard')?.rootId || primaryRootId;
   const nativeInternalRootPath = isNativeMode ? nativeVolumes[0]?.rootPath : undefined;
 
   // Dual pane history state
@@ -296,6 +300,8 @@ export default function App() {
   const [recycleChecked, setRecycleChecked] = useState(true);
   const [viewOptionsOpen, setViewOptionsOpen] = useState(false);
   const [activeToolId, setActiveToolId] = useState<ToolId>('image');
+  const [droppedToolFile, setDroppedToolFile] = useState<DroppedToolFile | null>(null);
+  const droppedToolSeqRef = useRef(0);
   const [loadedFolderIds, setLoadedFolderIds] = useState<Set<string>>(() => new Set());
   const [splashPhase, setSplashPhase] = useState<'visible' | 'fading' | 'done'>('visible');
   const [searchExpanded, setSearchExpanded] = useState(false);
@@ -305,7 +311,13 @@ export default function App() {
   const [analyzerRefreshTick, setAnalyzerRefreshTick] = useState(0);
   const pickerExtraNodesRef = useRef<FileNode[]>([]);
   const topSwipeRef = useRef<{ x: number; y: number } | null>(null);
-  const tabSwipeRef = useRef<{ x: number; y: number; time: number } | null>(null);
+  const tabSwipeRef = useRef<{ x: number; y: number; time: number; locked: 'x' | 'y' | null } | null>(null);
+  const [swipeLiveX, setSwipeLiveX] = useState(0);
+  const [tabAnimDir, setTabAnimDir] = useState<'left' | 'right' | 'fade' | null>(null);
+  const [tabAnimKey, setTabAnimKey] = useState(0);
+  const tabsScrollRef = useRef<HTMLDivElement>(null);
+  const tabAutoScrollRafRef = useRef<number | null>(null);
+  const tabAutoScrollVelRef = useRef(0);
   const zipBackRef = useRef<(() => boolean) | null>(null);
   const previewBackRef = useRef<(() => boolean) | null>(null);
   const [dragHoverTabKey, setDragHoverTabKey] = useState<string | null>(null);
@@ -681,6 +693,12 @@ export default function App() {
       if (isNativeMode && curNode?.nativePath) {
         loadNativeFolder(curNode.nativePath, curNode.volumeId, true);
       }
+      if (activeExtraTabId !== tabId) {
+        const oldIdx = activeExtraTabId ? extraStorageTabs.findIndex((t) => t.id === activeExtraTabId) : -1;
+        const newIdx = extraStorageTabs.findIndex((t) => t.id === tabId);
+        setTabAnimDir(newIdx > oldIdx ? 'right' : 'left');
+        setTabAnimKey((k) => k + 1);
+      }
       setActiveExtraTabId(tabId);
       setActiveSection(targetTab.sourceSection);
       setActivePane('primary');
@@ -689,7 +707,7 @@ export default function App() {
       }
       setSearchQuery('');
     },
-    [extraStorageTabs, nodesById, isNativeMode, loadNativeFolder]
+    [extraStorageTabs, activeExtraTabId, nodesById, isNativeMode, loadNativeFolder]
   );
 
   const handleCloseExtraTab = useCallback(
@@ -794,21 +812,39 @@ export default function App() {
   );
 
   const handleSelectSection = (section: NavSection, opts?: { preserveSelection?: boolean }) => {
+    const targetSection = section === 'sdcard' && !hasSdCard ? 'internal' : section;
+    const baseOrder: NavSection[] = hasSdCard
+      ? ['home', 'internal', 'sdcard', 'tools']
+      : ['home', 'internal', 'tools'];
+    const curPos = activeExtraTabId
+      ? baseOrder.length
+      : baseOrder.indexOf(activeSection);
+    const nextPos = baseOrder.indexOf(targetSection);
+    if (curPos !== nextPos || activeExtraTabId) {
+      if (curPos >= 0 && nextPos >= 0) {
+        setTabAnimDir(nextPos > curPos ? 'right' : 'left');
+      } else if (nextPos >= 0 && curPos >= baseOrder.length) {
+        setTabAnimDir('left');
+      } else {
+        setTabAnimDir('fade');
+      }
+      setTabAnimKey((k) => k + 1);
+    }
     setActiveExtraTabId(null);
-    setActiveSection(section);
+    setActiveSection(targetSection);
     if (!opts?.preserveSelection) {
       setSelectedIds(new Set());
     }
     setSearchQuery('');
-    if (section === 'internal') {
+    if (targetSection === 'internal') {
       const rootVol = activeVolumes[0];
       if (isNativeMode && rootVol) {
         loadNativeFolder(rootVol.rootPath, rootVol.id, true);
       }
       setPrimaryHistory({ stack: [primaryRootId], index: 0 });
       setActivePane('primary');
-    } else if (section === 'sdcard') {
-      const sdVol = activeVolumes[1] || activeVolumes[0];
+    } else if (targetSection === 'sdcard') {
+      const sdVol = activeVolumes.find((v) => v.id === 'sdcard') || activeVolumes[0];
       if (isNativeMode && sdVol) {
         loadNativeFolder(sdVol.rootPath, sdVol.id, true);
       }
@@ -874,8 +910,76 @@ export default function App() {
   useEffect(() => {
     return () => {
       if (dragHoverTimerRef.current) window.clearTimeout(dragHoverTimerRef.current);
+      if (tabAutoScrollRafRef.current) cancelAnimationFrame(tabAutoScrollRafRef.current);
     };
   }, []);
+
+  // Redirect away from SD Card if no SD card is inserted
+  useEffect(() => {
+    if (!hasSdCard && activeSection === 'sdcard' && !activeExtraTabId) {
+      setActiveSection('internal');
+      setPrimaryHistory({ stack: [primaryRootId], index: 0 });
+    }
+  }, [hasSdCard, activeSection, activeExtraTabId, primaryRootId]);
+
+  const stopTabBarAutoScroll = useCallback(() => {
+    tabAutoScrollVelRef.current = 0;
+    if (tabAutoScrollRafRef.current !== null) {
+      cancelAnimationFrame(tabAutoScrollRafRef.current);
+      tabAutoScrollRafRef.current = null;
+    }
+  }, []);
+
+  const updateTabBarAutoScroll = useCallback(
+    (clientX: number, clientY: number) => {
+      const scroller = tabsScrollRef.current;
+      if (!scroller) {
+        stopTabBarAutoScroll();
+        return;
+      }
+      const rect = scroller.getBoundingClientRect();
+      // Activate when pointer is near or over the tab bar vertically
+      if (clientY < rect.top - 24 || clientY > rect.bottom + 36) {
+        stopTabBarAutoScroll();
+        return;
+      }
+      const edge = 56;
+      let vel = 0;
+      if (clientX >= rect.left - 12 && clientX < rect.left + edge) {
+        const ratio = Math.min(1, Math.max(0, (rect.left + edge - clientX) / edge));
+        vel = -(3 + ratio * 10);
+      } else if (clientX > rect.right - edge && clientX <= rect.right + 12) {
+        const ratio = Math.min(1, Math.max(0, (clientX - (rect.right - edge)) / edge));
+        vel = 3 + ratio * 10;
+      }
+      tabAutoScrollVelRef.current = vel;
+      if (vel !== 0 && tabAutoScrollRafRef.current === null) {
+        const tick = () => {
+          const el = tabsScrollRef.current;
+          const v = tabAutoScrollVelRef.current;
+          if (!el || v === 0) {
+            tabAutoScrollRafRef.current = null;
+            return;
+          }
+          el.scrollLeft += v;
+          tabAutoScrollRafRef.current = requestAnimationFrame(tick);
+        };
+        tabAutoScrollRafRef.current = requestAnimationFrame(tick);
+      } else if (vel === 0) {
+        stopTabBarAutoScroll();
+      }
+    },
+    [stopTabBarAutoScroll]
+  );
+
+  const handleLoadPickerFolder = useCallback(
+    (folder: FileNode) => {
+      if (isNativeMode && folder.nativePath) {
+        loadNativeFolder(folder.nativePath, folder.volumeId, true);
+      }
+    },
+    [isNativeMode, loadNativeFolder]
+  );
 
   const isTabKeyActive = useCallback(
     (tabKey: string) => {
@@ -910,6 +1014,8 @@ export default function App() {
       handleSelectSection('internal', { preserveSelection });
     } else if (tabKey === 'base:sdcard') {
       handleSelectSection('sdcard', { preserveSelection });
+    } else if (tabKey === 'base:tools') {
+      handleSelectSection('tools', { preserveSelection });
     } else if (tabKey.startsWith('extra:')) {
       handleActivateExtraTab(tabKey.slice(6), { preserveSelection });
     }
@@ -930,7 +1036,7 @@ export default function App() {
           activateTabByKeyRef.current(tabKey, true);
           dragHoverTabKeyRef.current = null;
           setDragHoverTabKey(null);
-        }, 450);
+        }, 2000);
       }
     },
     [isTabKeyActive]
@@ -940,6 +1046,36 @@ export default function App() {
     (ids: string[], targetFolderId: string, extraNodes?: FileNode[]) => void
   >(() => {});
 
+  const sendNodeToTools = useCallback(
+    async (node: FileNode) => {
+      const file = await resolveNodeToFile(node);
+      if (!file) {
+        showToast('Could not read file for Tools');
+        return;
+      }
+      const ext = getExtension(file.name);
+      const cat = detectCategory(file.name, file.type);
+      const targetTool: ToolId =
+        ext === 'html' || ext === 'htm' || ext === 'xhtml'
+          ? 'html2apk'
+          : cat === 'images'
+            ? 'image'
+            : cat === 'audio'
+              ? 'audio'
+              : ['txt', 'json', 'csv', 'tsv', 'md', 'xml', 'yaml', 'yml', 'log', 'ini', 'js', 'ts', 'css'].includes(ext)
+                ? 'text'
+                : 'hash';
+      droppedToolSeqRef.current += 1;
+      setActiveToolId(targetTool);
+      setDroppedToolFile({ file, toolId: targetTool, seq: droppedToolSeqRef.current });
+      setActiveExtraTabId(null);
+      setActiveSection('tools');
+      setSelectedIds(new Set());
+      showToast(`Opened "${file.name}" in Tools`);
+    },
+    []
+  );
+
   const handleTabDrop = useCallback(
     (dragIds: string[], tabKey: string) => {
       if (dragHoverTimerRef.current) {
@@ -948,18 +1084,28 @@ export default function App() {
       }
       dragHoverTabKeyRef.current = null;
       setDragHoverTabKey(null);
+      if (tabKey === 'base:tools') {
+        const firstFile = dragIds.map((id) => nodesById[id]).find((n) => n && n.kind === 'file');
+        if (firstFile) {
+          sendNodeToTools(firstFile);
+        } else {
+          showToast('Drop a file (not a folder) onto Tools');
+        }
+        return;
+      }
       const targetFolderId = resolveTabTargetFolderId(tabKey);
       if (!targetFolderId || dragIds.length === 0) return;
       if (dragIds.every((id) => nodesById[id]?.parentId === targetFolderId)) return;
       moveNodesToFolderRef.current(dragIds, targetFolderId);
     },
-    [resolveTabTargetFolderId, nodesById]
+    [resolveTabTargetFolderId, nodesById, sendNodeToTools]
   );
 
   const handleHeaderTabDragOver = (tabKey: string, e: React.DragEvent) => {
     e.preventDefault();
     e.stopPropagation();
     e.dataTransfer.dropEffect = 'move';
+    updateTabBarAutoScroll(e.clientX, e.clientY);
     if (dragHoverTabKeyRef.current !== tabKey) {
       handleTabDragHover(tabKey);
     }
@@ -975,6 +1121,36 @@ export default function App() {
   const handleHeaderTabDrop = (tabKey: string, e: React.DragEvent) => {
     e.preventDefault();
     e.stopPropagation();
+    const osFile = e.dataTransfer.files?.[0];
+    if (osFile && tabKey === 'base:tools') {
+      if (dragHoverTimerRef.current) {
+        window.clearTimeout(dragHoverTimerRef.current);
+        dragHoverTimerRef.current = null;
+      }
+      dragHoverTabKeyRef.current = null;
+      setDragHoverTabKey(null);
+      draggingIdsRef.current = null;
+      const ext = getExtension(osFile.name);
+      const cat = detectCategory(osFile.name, osFile.type);
+      const targetTool: ToolId =
+        ext === 'html' || ext === 'htm' || ext === 'xhtml'
+          ? 'html2apk'
+          : cat === 'images'
+            ? 'image'
+            : cat === 'audio'
+              ? 'audio'
+              : ['txt', 'json', 'csv', 'tsv', 'md', 'xml', 'yaml', 'yml', 'log', 'ini', 'js', 'ts', 'css'].includes(ext)
+                ? 'text'
+                : 'hash';
+      droppedToolSeqRef.current += 1;
+      setActiveToolId(targetTool);
+      setDroppedToolFile({ file: osFile, toolId: targetTool, seq: droppedToolSeqRef.current });
+      setActiveExtraTabId(null);
+      setActiveSection('tools');
+      setSelectedIds(new Set());
+      showToast(`Opened "${osFile.name}" in Tools`);
+      return;
+    }
     let dragIds = draggingIdsRef.current || [];
     const raw = e.dataTransfer.getData('application/x-exfm-nodes');
     if (raw) {
@@ -2618,7 +2794,22 @@ export default function App() {
         >
           <div className="h-14 px-2 sm:px-4 flex items-center justify-between gap-1.5">
             {/* Left zone: Menu button + Compact selection badge (when selecting) + Tabs always visible */}
-            <div className="flex items-center gap-1 min-w-0 flex-1 overflow-x-auto explorer-scroll">
+            <div
+              ref={tabsScrollRef}
+              onDragOver={(e) => {
+                if (e.dataTransfer.types.includes('application/x-exfm-nodes')) {
+                  e.preventDefault();
+                  updateTabBarAutoScroll(e.clientX, e.clientY);
+                }
+              }}
+              onDragLeave={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                  stopTabBarAutoScroll();
+                }
+              }}
+              onDrop={() => stopTabBarAutoScroll()}
+              className="flex items-center gap-1 min-w-0 flex-1 overflow-x-auto explorer-scroll"
+            >
               <button
                 onClick={() => setMobileMenuOpen(true)}
                 aria-label="Open navigation menu"
@@ -2650,7 +2841,10 @@ export default function App() {
                   [
                     { id: 'home', label: 'Home', Icon: Home, droppable: false },
                     { id: 'internal', label: 'Internal', Icon: HardDrive, droppable: true },
-                    { id: 'sdcard', label: 'SD Card', Icon: MemoryStick, droppable: true },
+                    ...(hasSdCard
+                      ? [{ id: 'sdcard' as NavSection, label: 'SD Card', Icon: MemoryStick, droppable: true }]
+                      : []),
+                    { id: 'tools', label: 'Tools', Icon: Wrench, droppable: true },
                   ] as Array<{
                     id: NavSection;
                     label: string;
@@ -2674,7 +2868,7 @@ export default function App() {
                       onDrop={tab.droppable ? (e) => handleHeaderTabDrop(tabKey, e) : undefined}
                       title={tab.label}
                       aria-label={tab.label}
-                      className={`relative h-9 rounded-full flex items-center gap-1.5 shrink-0 transition-all whitespace-nowrap ${
+                      className={`relative overflow-hidden h-9 rounded-full flex items-center gap-1.5 shrink-0 transition-all duration-200 whitespace-nowrap ${
                         isDragHover
                           ? 'px-3 bg-white/35 ring-2 ring-white text-white font-semibold scale-[1.03]'
                           : showLabel
@@ -2687,6 +2881,13 @@ export default function App() {
                         <span className="text-[13px] leading-none pointer-events-none">
                           {tab.label}
                         </span>
+                      )}
+                      {isDragHover && !isActive && (
+                        <span
+                          key={tabKey}
+                          aria-hidden="true"
+                          className="absolute bottom-0 left-0 right-0 h-[3px] bg-white tab-hover-progress pointer-events-none"
+                        />
                       )}
                     </button>
                   );
@@ -2734,7 +2935,7 @@ export default function App() {
                       onDrop={(e) => handleHeaderTabDrop(tabKey, e)}
                       title={folderLabel}
                       aria-label={folderLabel}
-                      className={`h-9 rounded-full flex items-center justify-center shrink-0 transition-all whitespace-nowrap ${
+                      className={`relative overflow-hidden h-9 rounded-full flex items-center justify-center shrink-0 transition-all duration-200 whitespace-nowrap ${
                         isDragHover
                           ? 'px-3 gap-1.5 bg-white/35 ring-2 ring-white text-white font-semibold scale-[1.03]'
                           : 'w-9 text-white/75 hover:text-white hover:bg-white/10'
@@ -2746,14 +2947,22 @@ export default function App() {
                           {folderLabel}
                         </span>
                       )}
+                      {isDragHover && (
+                        <span
+                          key={tabKey}
+                          aria-hidden="true"
+                          className="absolute bottom-0 left-0 right-0 h-[3px] bg-white tab-hover-progress pointer-events-none"
+                        />
+                      )}
                     </button>
                   );
                 })}
 
-                  {!['home', 'internal', 'sdcard'].includes(activeSection) && !activeExtraTabId && (() => {
+                  {!['home', 'internal', 'sdcard', 'tools'].includes(activeSection) && !activeExtraTabId && (() => {
                     const extraMeta: Record<string, { label: string; Icon: React.ComponentType<{ className?: string }> }> = {
                       apps: { label: 'Apps', Icon: AppWindow },
                       tools: { label: 'Tools', Icon: Wrench },
+                      retro: { label: 'Retro Games', Icon: Gamepad2 },
                       analyzer: { label: 'Analyse', Icon: PieChart },
                       images: { label: 'Images', Icon: ImageIcon },
                       audio: { label: 'Audio', Icon: Music },
@@ -2911,7 +3120,7 @@ export default function App() {
               tabSwipeRef.current = null;
               return;
             }
-            if (!['home', 'internal', 'sdcard'].includes(activeSection)) {
+            if (!['home', 'internal', 'sdcard', 'tools'].includes(activeSection)) {
               tabSwipeRef.current = null;
               return;
             }
@@ -2928,11 +3137,31 @@ export default function App() {
               x: e.touches[0].clientX,
               y: e.touches[0].clientY,
               time: Date.now(),
+              locked: null,
             };
+          }}
+          onTouchMove={(e) => {
+            const start = tabSwipeRef.current;
+            if (!start || e.touches.length !== 1) return;
+            if (document.querySelector('.drag-pop-active, .item-drag-source')) {
+              tabSwipeRef.current = null;
+              setSwipeLiveX(0);
+              return;
+            }
+            const dx = e.touches[0].clientX - start.x;
+            const dy = e.touches[0].clientY - start.y;
+            if (!start.locked && (Math.abs(dx) > 12 || Math.abs(dy) > 12)) {
+              start.locked = Math.abs(dx) > Math.abs(dy) * 1.3 ? 'x' : 'y';
+            }
+            if (start.locked === 'x') {
+              const clamped = Math.max(-72, Math.min(72, dx * 0.32));
+              setSwipeLiveX(clamped);
+            }
           }}
           onTouchEnd={(e) => {
             const start = tabSwipeRef.current;
             tabSwipeRef.current = null;
+            setSwipeLiveX(0);
             if (!start || e.changedTouches.length === 0) return;
             // Skip if a file/folder drag gesture is active
             if (document.querySelector('.drag-pop-active, .item-drag-source')) return;
@@ -2945,7 +3174,8 @@ export default function App() {
             const orderedTabs: Array<{ kind: 'base'; id: NavSection } | { kind: 'extra'; id: string }> = [
               { kind: 'base', id: 'home' },
               { kind: 'base', id: 'internal' },
-              { kind: 'base', id: 'sdcard' },
+              ...(hasSdCard ? [{ kind: 'base' as const, id: 'sdcard' as NavSection }] : []),
+              { kind: 'base', id: 'tools' },
               ...extraStorageTabs.map((t) => ({ kind: 'extra' as const, id: t.id })),
             ];
             const idx = activeExtraTabId
@@ -2961,11 +3191,14 @@ export default function App() {
                   : null;
             if (!targetTab) return;
 
+            setTabAnimDir(dx < 0 ? 'right' : 'left');
+            setTabAnimKey((k) => k + 1);
             if (targetTab.kind === 'extra') handleActivateExtraTab(targetTab.id);
             else handleSelectSection(targetTab.id);
           }}
           onTouchCancel={() => {
             tabSwipeRef.current = null;
+            setSwipeLiveX(0);
           }}
         >
           {isNativeAndroid && !nativeHasPermission && (
@@ -2986,6 +3219,22 @@ export default function App() {
             </div>
           )}
 
+          <div
+            key={tabAnimKey}
+            className={`flex-1 min-h-0 flex flex-col ${
+              tabAnimDir === 'right'
+                ? 'tab-enter-from-right'
+                : tabAnimDir === 'left'
+                  ? 'tab-enter-from-left'
+                  : tabAnimDir === 'fade'
+                    ? 'tab-enter-fade'
+                    : ''
+            }`}
+            style={{
+              transform: swipeLiveX !== 0 ? `translateX(${swipeLiveX}px)` : undefined,
+              transition: swipeLiveX === 0 ? 'transform 180ms cubic-bezier(0.22, 1, 0.36, 1)' : 'none',
+            }}
+          >
           {activeSection === 'home' ? (
             <div className="flex-1 overflow-y-auto no-scrollbar">
               <HomeDashboard
@@ -3029,13 +3278,25 @@ export default function App() {
           ) : activeSection === 'tools' ? (
             <div className="flex-1 overflow-y-auto explorer-scroll">
               <ToolsHub
-                key={activeToolId}
                 initialTool={activeToolId}
+                droppedFile={droppedToolFile}
                 nodes={nodes}
                 nodesById={nodesById}
+                volumes={activeVolumes}
+                onLoadFolder={handleLoadPickerFolder}
                 onSaveConvertedFile={handleSaveConvertedFile}
                 onOpenFolder={(fid) => navigateToFolder(fid, 'primary')}
                 onDeleteNodes={handleTrashNodes}
+                onNotify={showToast}
+              />
+            </div>
+          ) : activeSection === 'retro' ? (
+            <div className="flex-1 min-h-0 overflow-y-auto explorer-scroll">
+              <RetroEmulator
+                nodes={nodes}
+                nodesById={nodesById}
+                volumes={activeVolumes}
+                onLoadFolder={handleLoadPickerFolder}
                 onNotify={showToast}
               />
             </div>
@@ -3110,10 +3371,14 @@ export default function App() {
                 onShare={handleShareNodes}
                 onDragStateChange={(ids) => {
                   draggingIdsRef.current = ids;
-                  if (!ids) handleTabDragHover(null);
+                  if (!ids) {
+                    handleTabDragHover(null);
+                    stopTabBarAutoScroll();
+                  }
                 }}
                 onTouchTabHover={handleTabDragHover}
                 onTouchTabDrop={handleTabDrop}
+                onTouchTabDragMove={updateTabBarAutoScroll}
                 searchQuery={searchQuery}
                 onSearchChange={setSearchQuery}
                 compact={settings.dualPane}
@@ -3189,10 +3454,14 @@ export default function App() {
                   onShare={handleShareNodes}
                   onDragStateChange={(ids) => {
                     draggingIdsRef.current = ids;
-                    if (!ids) handleTabDragHover(null);
+                    if (!ids) {
+                      handleTabDragHover(null);
+                      stopTabBarAutoScroll();
+                    }
                   }}
                   onTouchTabHover={handleTabDragHover}
                   onTouchTabDrop={handleTabDrop}
+                  onTouchTabDragMove={updateTabBarAutoScroll}
                   searchQuery=""
                   compact
                   onClosePane={() => setSettings((prev) => ({ ...prev, dualPane: false }))}
@@ -3200,6 +3469,7 @@ export default function App() {
               )}
             </div>
           )}
+          </div>
 
           {/* Contextual Bottom Action Bar (shown ONLY during clipboard or selection) */}
           {(clipboard || selectedIds.size > 0) && (

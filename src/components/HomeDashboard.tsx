@@ -11,6 +11,7 @@ import {
   FileText,
   Film,
   FolderDown,
+  Gamepad2,
   Image as ImageIcon,
   Music,
   PieChart,
@@ -42,50 +43,6 @@ interface HomeDashboardProps {
   onOpenTool: (tool: ToolId) => void;
   onOpenAnalyzer: (initialTab?: 'all' | 'large' | 'duplicates' | 'categories') => void;
 }
-
-const RingGauge: React.FC<{
-  percent: number;
-  strokeColor: string;
-  size?: number;
-}> = ({ percent, strokeColor, size = 58 }) => {
-  const strokeWidth = 5;
-  const radius = (size - strokeWidth) / 2;
-  const circumference = 2 * Math.PI * radius;
-  const clamped = Math.min(100, Math.max(0, percent));
-  const offset = circumference - (clamped / 100) * circumference;
-
-  return (
-    <div className="relative shrink-0" style={{ width: size, height: size }}>
-      <svg width={size} height={size} className="-rotate-90">
-        <circle
-          cx={size / 2}
-          cy={size / 2}
-          r={radius}
-          fill="none"
-          stroke="currentColor"
-          strokeWidth={strokeWidth}
-          className="text-slate-200 dark:text-slate-700/80"
-        />
-        <circle
-          cx={size / 2}
-          cy={size / 2}
-          r={radius}
-          fill="none"
-          stroke={strokeColor}
-          strokeWidth={strokeWidth}
-          strokeLinecap="round"
-          strokeDasharray={circumference}
-          strokeDashoffset={offset}
-        />
-      </svg>
-      <div className="absolute inset-0 flex items-center justify-center">
-        <span className="font-mono tabular-nums text-[12.5px] font-semibold text-slate-900 dark:text-white">
-          {Math.round(clamped)}%
-        </span>
-      </div>
-    </div>
-  );
-};
 
 interface HomeTile {
   id: string;
@@ -260,37 +217,47 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
 
   return (
     <div className="min-h-full flex flex-col pt-3 gap-5 bg-[#1D6FD8] dark:bg-[#132238]">
-      {/* Compact Vertical SD-Card Storage Strip */}
+      {/* Compact Vertical SD-Card Storage Strip (all indicators scaled proportionally inside SVG viewBox) */}
       <section
         aria-label="Storage volumes"
-        className="w-full max-w-[430px] sm:max-w-[460px] mx-auto px-4 sm:px-5 pt-1 grid grid-cols-2 gap-3.5 sm:gap-5"
+        className={`w-full mx-auto px-4 sm:px-5 pt-1 grid gap-3.5 sm:gap-5 ${
+          volumes.length === 1
+            ? 'max-w-[230px] grid-cols-1'
+            : 'max-w-[430px] sm:max-w-[460px] grid-cols-2'
+        }`}
       >
         {volumes.map((vol) => {
           const stats = volumeStats[vol.id];
-          const usedPct = Math.min(100, (stats.usedBytes / vol.capacityBytes) * 100);
+          const usedPct = Math.min(100, Math.max(0, (stats.usedBytes / vol.capacityBytes) * 100));
           const freeBytes = Math.max(0, vol.capacityBytes - stats.usedBytes);
           const isInternal = vol.id === 'internal';
           const ringColor = isInternal ? '#1D6FD8' : '#0D9488';
+          const radius = 38;
+          const circumference = 2 * Math.PI * radius;
+          const dashOffset = circumference - (usedPct / 100) * circumference;
+          const usedLabel = `${formatBytes(stats.usedBytes)} / ${formatBytes(vol.capacityBytes, 0)}`;
+          const freeLabel = `${formatBytes(freeBytes)} free`;
 
           return (
             <button
               key={vol.id}
               type="button"
               onClick={() => onNavigateSection(vol.id)}
+              aria-label={`${vol.label}, ${Math.round(usedPct)}% used, ${freeLabel}`}
               className="group relative aspect-[3/4] w-full text-center transition-transform duration-150 hover:-translate-y-0.5 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80 rounded-2xl"
             >
-              {/* Crisp Vertical SD Card Silhouette */}
               <svg
                 viewBox="0 0 180 240"
-                className="absolute inset-0 w-full h-full drop-shadow-md pointer-events-none"
-                aria-hidden="true"
+                className="w-full h-full drop-shadow-md block"
+                preserveAspectRatio="xMidYMid meet"
               >
+                {/* Vertical SD Card Silhouette */}
                 <path
                   d="M 16 2 L 132 2 Q 138 2 142 6 L 174 38 Q 178 42 178 48 L 178 224 Q 178 238 164 238 L 16 238 Q 2 238 2 224 L 2 94 L 6 91 L 6 73 L 2 70 L 2 16 Q 2 2 16 2 Z"
                   className="fill-white dark:fill-[#161B22] stroke-white/40 dark:stroke-slate-700/80 group-hover:stroke-white/90 dark:group-hover:stroke-blue-400/70 transition-colors"
                   strokeWidth="2"
                 />
-                {/* Subtle SD gold/slate contact pins along the top edge */}
+                {/* SD Contact Pins */}
                 <g className="fill-slate-200/85 dark:fill-slate-700/75">
                   <rect x="20" y="13" width="12" height="17" rx="2.5" />
                   <rect x="38" y="13" width="12" height="17" rx="2.5" />
@@ -299,27 +266,64 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                   <rect x="92" y="13" width="12" height="17" rx="2.5" />
                   <rect x="110" y="13" width="12" height="17" rx="2.5" />
                 </g>
+
+                {/* Proportional Circular Ring Gauge */}
+                <g transform="translate(90, 99)">
+                  <circle
+                    r={radius}
+                    fill="none"
+                    strokeWidth="7.5"
+                    className="stroke-slate-200 dark:stroke-slate-700/80"
+                  />
+                  <circle
+                    r={radius}
+                    fill="none"
+                    stroke={ringColor}
+                    strokeWidth="7.5"
+                    strokeLinecap="round"
+                    strokeDasharray={circumference}
+                    strokeDashoffset={dashOffset}
+                    transform="rotate(-90)"
+                  />
+                  <text
+                    textAnchor="middle"
+                    dominantBaseline="central"
+                    className="fill-slate-900 dark:fill-white font-mono font-bold"
+                    fontSize="17.5"
+                  >
+                    {Math.round(usedPct)}%
+                  </text>
+                </g>
+
+                {/* Volume Name & Capacity Labels */}
+                <text
+                  x="90"
+                  y="169"
+                  textAnchor="middle"
+                  className="fill-slate-900 dark:fill-white font-semibold"
+                  fontSize="16"
+                >
+                  {vol.label}
+                </text>
+                <text
+                  x="90"
+                  y="191"
+                  textAnchor="middle"
+                  className="fill-slate-600 dark:fill-slate-300 font-mono font-medium"
+                  fontSize="11.5"
+                >
+                  {usedLabel}
+                </text>
+                <text
+                  x="90"
+                  y="210"
+                  textAnchor="middle"
+                  className="fill-slate-400 dark:fill-slate-500 font-mono"
+                  fontSize="11"
+                >
+                  {freeLabel}
+                </text>
               </svg>
-
-              {/* Card Content */}
-              <div className="relative z-10 h-full w-full flex flex-col items-center justify-between px-3 pt-11 sm:pt-12 pb-4 sm:pb-5">
-                <RingGauge percent={usedPct} strokeColor={ringColor} size={62} />
-
-                <div className="w-full min-w-0 flex flex-col items-center gap-0.5">
-                  <div className="flex items-center justify-center gap-1 max-w-full">
-                    <h2 className="font-display text-[13.5px] sm:text-[14.5px] font-semibold text-slate-900 dark:text-white truncate">
-                      {vol.label}
-                    </h2>
-                    <ChevronRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-blue-600 dark:group-hover:text-blue-400 shrink-0 transition-colors" />
-                  </div>
-                  <div className="font-mono tabular-nums text-[11px] sm:text-[12px] font-medium text-slate-600 dark:text-slate-300 truncate max-w-full">
-                    {formatBytes(stats.usedBytes)} / {formatBytes(vol.capacityBytes, 0)}
-                  </div>
-                  <div className="text-[10.5px] sm:text-[11px] text-slate-400 dark:text-slate-500 tabular-nums truncate max-w-full">
-                    {formatBytes(freeBytes)} free
-                  </div>
-                </div>
-              </div>
             </button>
           );
         })}
@@ -360,6 +364,30 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
               </button>
             );
           })}
+        </div>
+
+        {/* Retro Games Emulator Launch Card */}
+        <div className="max-w-[920px] mx-auto mt-5 pt-4 border-t border-slate-100 dark:border-slate-800/80">
+          <button
+            type="button"
+            onClick={() => onNavigateSection('retro')}
+            className="w-full flex items-center justify-between gap-3 px-4 py-3 rounded-2xl bg-slate-50 dark:bg-slate-800/60 hover:bg-indigo-50/70 dark:hover:bg-indigo-500/15 border border-slate-200/80 dark:border-slate-700/70 transition-colors text-left"
+          >
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-10 h-10 rounded-xl bg-indigo-100 dark:bg-indigo-500/20 text-indigo-600 dark:text-indigo-400 flex items-center justify-center shrink-0">
+                <Gamepad2 className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-[13.5px] font-semibold text-slate-900 dark:text-white truncate">
+                  Retro Games
+                </div>
+                <div className="text-[11.5px] text-slate-500 dark:text-slate-400 truncate">
+                  Consoles, cartridge art, virtual gamepad &amp; 4 built-in games
+                </div>
+              </div>
+            </div>
+            <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+          </button>
         </div>
       </section>
     </div>
