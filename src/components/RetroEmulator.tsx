@@ -22,6 +22,123 @@ import { FileNode, StorageVolumeInfo } from '../types/fs';
 import { getBlob, putBlob, deleteBlob } from '../db/storage';
 import { formatBytes, getExtension, ROM_EXTENSIONS } from '../utils/format';
 import { InAppFilePickerModal } from './InAppFilePickerModal';
+import { showInterstitialAd } from '../utils/ads';
+
+const EJS_CORE_MAP: Record<Exclude<ConsoleId, 'all'>, string> = {
+  nes: 'nes',
+  snes: 'snes',
+  gb: 'gb',
+  gba: 'gba',
+  genesis: 'segaMD',
+  n64: 'n64',
+  atari: 'atari2600',
+};
+
+function buildEmulatorJsSrcDoc(opts: {
+  core: string;
+  gameName: string;
+  accent: string;
+  muted: boolean;
+}): string {
+  const safeCore = JSON.stringify(opts.core);
+  const safeName = JSON.stringify(opts.gameName).replace(/</g, '\\u003c');
+  const safeColor = JSON.stringify(opts.accent);
+  const safeVolume = opts.muted ? '0' : '1';
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+<style>
+  html, body { margin:0; padding:0; width:100%; height:100%; background:#000; overflow:hidden; font-family:system-ui,sans-serif; color:#e2e8f0; }
+  #game { width:100%; height:100%; }
+  #status { position:fixed; inset:0; display:flex; align-items:center; justify-content:center; flex-direction:column; gap:8px; background:#070a10; font-size:13px; text-align:center; padding:16px; }
+</style>
+</head>
+<body>
+<div id="game"></div>
+<div id="status">Waiting for ROM data…</div>
+<script>
+(function(){
+  var started = false;
+  var activeUrl = null;
+  var statusEl = document.getElementById('status');
+  function report(status, message){
+    try { parent.postMessage({ __fsfmEmu: true, status: status, message: message || '' }, '*'); } catch(_) {}
+  }
+  function bootWithBuffer(buffer, fileName){
+    if(started) return;
+    started = true;
+    if(statusEl) statusEl.textContent = 'Loading emulator core…';
+    try {
+      var blob = new Blob([buffer], { type: 'application/octet-stream' });
+      activeUrl = URL.createObjectURL(blob);
+    } catch(err) {
+      report('error', 'Failed to prepare ROM buffer.');
+      return;
+    }
+    window.EJS_player = '#game';
+    window.EJS_core = ${safeCore};
+    window.EJS_gameUrl = activeUrl;
+    window.EJS_gameName = ${safeName} || fileName || 'ROM';
+    window.EJS_color = ${safeColor};
+    window.EJS_startOnLoaded = true;
+    window.EJS_pathtodata = 'https://cdn.emulatorjs.org/stable/data/';
+    window.EJS_AdUrl = '';
+    window.EJS_biosUrl = '';
+    window.EJS_volume = ${safeVolume};
+    window.EJS_Buttons = { fullscreen: true, saveState: true, loadState: true, quickSave: true, quickLoad: true };
+    window.EJS_onGameStart = function(){
+      if(statusEl) statusEl.style.display = 'none';
+      report('ready');
+    };
+    window.addEventListener('beforeunload', function(){
+      if(activeUrl) { try { URL.revokeObjectURL(activeUrl); } catch(_) {} }
+    });
+    var loadTimer = setTimeout(function(){
+      if(statusEl && statusEl.style.display !== 'none'){
+        statusEl.textContent = 'Still downloading emulator core… Make sure you have an internet connection.';
+      }
+    }, 12000);
+    var s = document.createElement('script');
+    s.src = 'https://cdn.emulatorjs.org/stable/data/loader.js';
+    s.async = true;
+    s.onload = function(){
+      clearTimeout(loadTimer);
+      if(statusEl) statusEl.textContent = 'Starting game…';
+      report('core-loaded');
+      // Hide status once EmulatorJS mounts its canvas
+      var poll = setInterval(function(){
+        var c = document.querySelector('#game canvas');
+        if(c){
+          clearInterval(poll);
+          if(statusEl) statusEl.style.display = 'none';
+          report('ready');
+        }
+      }, 300);
+      setTimeout(function(){ clearInterval(poll); }, 25000);
+    };
+    s.onerror = function(){
+      clearTimeout(loadTimer);
+      if(statusEl) statusEl.textContent = 'Could not load emulator core from CDN.';
+      report('error', 'Could not reach EmulatorJS CDN. Check your internet connection and tap Retry.');
+    };
+    document.body.appendChild(s);
+  }
+  window.addEventListener('message', function(e){
+    if(e.source !== parent) return;
+    var msg = e.data;
+    if(!msg || !msg.__fsfmRom) return;
+    if(msg.buffer){
+      bootWithBuffer(msg.buffer, msg.fileName || '');
+    }
+  });
+  report('awaiting-rom');
+})();
+</script>
+</body>
+</html>`;
+}
 
 type ConsoleId = 'all' | 'nes' | 'snes' | 'gb' | 'gba' | 'genesis' | 'n64' | 'atari';
 type SortMode = 'title' | 'console' | 'year' | 'recent' | 'favorite';
@@ -404,8 +521,13 @@ export const RetroEmulator: React.FC<RetroEmulatorProps> = ({
   const [artPickerGameId, setArtPickerGameId] = useState<string | null>(null);
   const [saveSlotMessage, setSaveSlotMessage] = useState<string | null>(null);
   const [externalRomLoadedSize, setExternalRomLoadedSize] = useState<number | null>(null);
+  const [romStatus, setRomStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
+  const [romError, setRomError] = useState<string | null>(null);
+  const [romRetryKey, setRomRetryKey] = useState(0);
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const emuIframeRef = useRef<HTMLIFrameElement>(null);
+  const romBufferRef = useRef<ArrayBuffer | null>(null);
   const padRef = useRef<PadState>({ ...EMPTY_PAD });
   const prevPadRef = useRef<PadState>({ ...EMPTY_PAD });
   const audioRef = useRef<ChipAudio>(new ChipAudio());
@@ -470,16 +592,90 @@ export const RetroEmulator: React.FC<RetroEmulatorProps> = ({
     setGameOver(false);
     setOptionsOpen(false);
     setExternalRomLoadedSize(null);
+    setRomError(null);
+    romBufferRef.current = null;
     gameStateRef.current = null;
     resetFlagRef.current = true;
     setGames((prev) =>
       prev.map((g) => (g.id === game.id ? { ...g, lastPlayed: Date.now() } : g))
     );
     if (!game.isBuiltin) {
-      const blob = await getBlob(`rom:${game.id}`);
-      setExternalRomLoadedSize(blob ? blob.size : game.fileSize || 0);
+      setRomStatus('loading');
+      try {
+        const blob = await getBlob(`rom:${game.id}`);
+        if (!blob) {
+          setRomStatus('error');
+          setRomError('ROM file could not be found in local storage. Please re-import it.');
+          return;
+        }
+        setExternalRomLoadedSize(blob.size);
+        const buf = await blob.arrayBuffer();
+        romBufferRef.current = buf;
+        // If iframe already signaled awaiting-rom before buffer arrived, send it now
+        const target = emuIframeRef.current?.contentWindow;
+        if (target) {
+          target.postMessage(
+            { __fsfmRom: true, buffer: buf, fileName: game.fileName || `${game.title}.bin` },
+            '*'
+          );
+        }
+      } catch {
+        setRomStatus('error');
+        setRomError('Failed to read ROM bytes from local storage.');
+      }
+    } else {
+      setRomStatus('idle');
     }
   }, []);
+
+  const closeActiveGame = useCallback(() => {
+    romBufferRef.current = null;
+    setRomStatus('idle');
+    setRomError(null);
+    setActiveGame(null);
+    showInterstitialAd();
+  }, []);
+
+  useEffect(() => {
+    if (!activeGame || activeGame.isBuiltin) return;
+    const onMessage = (e: MessageEvent) => {
+      const iframeWin = emuIframeRef.current?.contentWindow;
+      if (!iframeWin || e.source !== iframeWin) return;
+      const msg = e.data;
+      if (!msg || typeof msg !== 'object' || msg.__fsfmEmu !== true) return;
+      if (msg.status === 'awaiting-rom') {
+        if (romBufferRef.current) {
+          iframeWin.postMessage(
+            {
+              __fsfmRom: true,
+              buffer: romBufferRef.current,
+              fileName: activeGame.fileName || `${activeGame.title}.bin`,
+            },
+            '*'
+          );
+        }
+      } else if (msg.status === 'ready') {
+        setRomStatus('ready');
+        setRomError(null);
+      } else if (msg.status === 'error') {
+        setRomStatus('error');
+        setRomError(msg.message || 'Emulator core failed to start.');
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [activeGame]);
+
+  const emulatorSrcDoc = useMemo(() => {
+    if (!activeGame || activeGame.isBuiltin) return '';
+    const meta = CONSOLE_BY_ID[activeGame.consoleId];
+    return buildEmulatorJsSrcDoc({
+      core: EJS_CORE_MAP[activeGame.consoleId] || 'nes',
+      gameName: activeGame.title,
+      accent: meta.accent,
+      muted: options.muted,
+    });
+  }, [activeGame, options.muted, romRetryKey]);
 
   const handleSaveState = useCallback(() => {
     if (!activeGame || !gameStateRef.current) return;
@@ -1181,7 +1377,7 @@ export const RetroEmulator: React.FC<RetroEmulatorProps> = ({
           <div className="flex items-center gap-2 min-w-0">
             <button
               type="button"
-              onClick={() => setActiveGame(null)}
+              onClick={closeActiveGame}
               className="p-1.5 rounded-lg hover:bg-white/10 text-slate-300"
               aria-label="Back to library"
             >
@@ -1190,8 +1386,9 @@ export const RetroEmulator: React.FC<RetroEmulatorProps> = ({
             <div className="min-w-0">
               <div className="text-[13.5px] font-semibold truncate">{activeGame.title}</div>
               <div className="text-[10.5px] font-mono text-slate-400">
-                {meta.shortLabel} · Score {score}
-                {activeGame.bestScore ? ` · Best ${activeGame.bestScore}` : ''}
+                {activeGame.isBuiltin
+                  ? `${meta.shortLabel} · Score ${score}${activeGame.bestScore ? ` · Best ${activeGame.bestScore}` : ''}`
+                  : `${meta.shortLabel} · ${activeGame.fileName || 'ROM'}${externalRomLoadedSize ? ` · ${formatBytes(externalRomLoadedSize)}` : ''}`}
               </div>
             </div>
           </div>
@@ -1259,8 +1456,8 @@ export const RetroEmulator: React.FC<RetroEmulatorProps> = ({
         {/* Viewport */}
         <div className="flex-1 min-h-0 relative flex items-center justify-center p-2 sm:p-4 bg-[#070A10]">
           <div
-            className={`relative max-w-full max-h-full ${aspectCls} bg-black rounded-lg overflow-hidden border border-slate-800 shadow-2xl flex items-center justify-center`}
-            style={{ width: options.aspect === 'fit' ? '100%' : 'min(100%, 640px)' }}
+            className={`relative max-w-full max-h-full ${activeGame.isBuiltin ? aspectCls : 'w-full h-full'} bg-black rounded-lg overflow-hidden border border-slate-800 shadow-2xl flex items-center justify-center`}
+            style={{ width: !activeGame.isBuiltin || options.aspect === 'fit' ? '100%' : 'min(100%, 640px)' }}
           >
             {activeGame.isBuiltin ? (
               <canvas
@@ -1269,23 +1466,38 @@ export const RetroEmulator: React.FC<RetroEmulatorProps> = ({
                 style={{ imageRendering: options.pixelated ? 'pixelated' : 'auto' }}
               />
             ) : (
-              <div className="p-6 text-center max-w-md space-y-3">
-                <div
-                  className="mx-auto w-28 h-20 rounded-lg overflow-hidden border border-slate-700"
-                >
-                  <CartridgeArt game={activeGame} />
-                </div>
-                <div className="text-[15px] font-semibold">{activeGame.title}</div>
-                <div className="text-[12px] font-mono text-slate-400">
-                  {meta.label} · {activeGame.fileName}
-                  {externalRomLoadedSize ? ` · ${formatBytes(externalRomLoadedSize)}` : ''}
-                </div>
-                <p className="text-[12.5px] text-slate-300 leading-relaxed">
-                  ROM metadata, box art, controls, and save slots are organized here offline.
-                  Executing native {meta.shortLabel} binary ROMs requires an external libretro/WASM
-                  emulator core not bundled inside this build; try one of the 4 built-in playable
-                  arcade titles directly in the library.
-                </p>
+              <div className="relative w-full h-full bg-black">
+                <iframe
+                  ref={emuIframeRef}
+                  key={`${activeGame.id}-${romRetryKey}`}
+                  title={activeGame.title}
+                  sandbox="allow-scripts allow-same-origin allow-pointer-lock allow-downloads allow-forms allow-modals"
+                  allow="autoplay; fullscreen; gamepad"
+                  srcDoc={emulatorSrcDoc}
+                  className="w-full h-full border-0 bg-black"
+                />
+                {romStatus === 'error' && (
+                  <div className="absolute inset-0 bg-[#070A10]/95 flex flex-col items-center justify-center p-6 text-center gap-3">
+                    <div className="w-24 h-16 rounded-lg overflow-hidden border border-slate-700">
+                      <CartridgeArt game={activeGame} />
+                    </div>
+                    <div className="text-[15px] font-semibold text-white">{activeGame.title}</div>
+                    <p className="text-[12.5px] text-slate-300 max-w-md leading-relaxed">
+                      {romError || 'Could not start the emulator core.'}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRomStatus('loading');
+                        setRomError(null);
+                        setRomRetryKey((k) => k + 1);
+                      }}
+                      className="px-4 py-2 rounded-lg bg-[#1D6FD8] hover:bg-blue-700 text-white text-[13px] font-semibold"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                )}
               </div>
             )}
 
@@ -1445,8 +1657,8 @@ export const RetroEmulator: React.FC<RetroEmulatorProps> = ({
           )}
         </div>
 
-        {/* Virtual On-Screen Retro Controller */}
-        {options.showControls && (
+        {/* Virtual On-Screen Retro Controller (built-in games; EmulatorJS includes its own touch gamepad & controls) */}
+        {activeGame.isBuiltin && options.showControls && (
           <div
             className="shrink-0 bg-[#101521] border-t border-slate-800 px-4 pt-3 pb-[calc(0.85rem+var(--safe-bottom))] flex flex-col gap-2"
             style={{ opacity: options.controlOpacity }}

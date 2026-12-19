@@ -75,6 +75,7 @@ import {
 } from './utils/format';
 import { createZipFromNodes, extractZipBlob } from './utils/zipUtils';
 import { generateSampleManualPdfBlob } from './utils/sampleContent';
+import { initAds, showInterstitialAd } from './utils/ads';
 import { Sidebar } from './components/Sidebar';
 import { HomeDashboard } from './components/HomeDashboard';
 import { ExplorerPane, PaneContext } from './components/ExplorerPane';
@@ -328,8 +329,9 @@ export default function App() {
   // Hidden folder picker input (used by Sidebar "Open Local Folder")
   const folderInputRef = useRef<HTMLInputElement>(null);
 
-  // Brief cold-boot splash screen fade-out
+  // Brief cold-boot splash screen fade-out & AdMob bridge init
   useEffect(() => {
+    initAds();
     const t1 = window.setTimeout(() => setSplashPhase('fading'), 650);
     const t2 = window.setTimeout(() => setSplashPhase('done'), 1050);
     return () => {
@@ -830,8 +832,12 @@ export default function App() {
       }
       setTabAnimKey((k) => k + 1);
     }
+    const leavingRetro = activeSection === 'retro' && targetSection !== 'retro';
     setActiveExtraTabId(null);
     setActiveSection(targetSection);
+    if (leavingRetro) {
+      showInterstitialAd();
+    }
     if (!opts?.preserveSelection) {
       setSelectedIds(new Set());
     }
@@ -3242,6 +3248,23 @@ export default function App() {
                 volumeStats={volumeStats}
                 categoryStats={categoryStats}
                 recentCount={recentFiles.length}
+                adVisible={
+                  activeSection === 'home' &&
+                  splashPhase === 'done' &&
+                  !previewState &&
+                  !zipBrowserNode &&
+                  !folderAnalyzerOpen &&
+                  !apkPrompt &&
+                  !clipboardOpen &&
+                  !createModal.open &&
+                  !renameNode &&
+                  !pickerModal.open &&
+                  !confirmModal.open &&
+                  !viewOptionsOpen &&
+                  !mobileMenuOpen &&
+                  !permissionOpen &&
+                  !propertiesNodeId
+                }
                 onNavigateSection={handleSelectSection}
                 onOpenTool={(tool) => {
                   setActiveToolId(tool);

@@ -103,86 +103,118 @@ jobs:
           git commit -m "chore: bump version to ${{ steps.version.outputs.tag }} [skip ci]"
           git push origin HEAD:${{ github.ref_name }}
 
-      - name: Build web assets
-        run: npm run build
-
-      - name: Generate & configure Capacitor Android project
-        run: |
-          if [ ! -d "android" ]; then
-            npx cap add android
-          fi
-          node scripts/configure-android.mjs
-          npx cap sync android
-          chmod +x android/gradlew
-
-      - name: Build Debug APK
-        working-directory: android
-        run: |
-          for attempt in 1 2 3; do
-            echo "Gradle assembleDebug attempt $attempt/3..."
-            if ./gradlew assembleDebug --no-daemon; then
-              exit 0
-            fi
-            if [ "$attempt" -lt 3 ]; then
-              echo "Retrying in $((attempt * 15))s..."
-              sleep $((attempt * 15))
-            fi
-          done
-          exit 1
-
-      - name: Rename APK artifact
-        run: |
-          APK_NAME="FS-File-Manager-${{ steps.version.outputs.tag }}.apk"
-          cp android/app/build/outputs/apk/debug/app-debug.apk "$APK_NAME"
-          echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
-        id: artifact
-
-      - name: Build Signed Release APK (optional if keystore secrets exist)
-        if: ${{ env.HAS_KEYSTORE == 'true' }}
+      - name: Build Web + Android (With Ads)
         env:
+          VITE_ENABLE_ADS: 'true'
+          ENABLE_ADS: 'true'
           HAS_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/app/release.keystore
+          npm run build
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          ENABLE_ADS=true node scripts/configure-android.mjs
+          npx cap sync android
+          chmod +x android/gradlew
+          rm -rf android/app/build/outputs/apk
           cd android
           for attempt in 1 2 3; do
-            echo "Gradle assembleRelease attempt $attempt/3..."
-            if ./gradlew assembleRelease --no-daemon \
-              -Pandroid.injected.signing.store.file=release.keystore \
-              -Pandroid.injected.signing.store.password="$KEYSTORE_PASSWORD" \
-              -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
-              -Pandroid.injected.signing.key.password="$KEY_PASSWORD"; then
+            echo "Gradle assembleDebug (ads) attempt $attempt/3..."
+            if ./gradlew assembleDebug --no-daemon; then
               break
             fi
-            if [ "$attempt" -eq 3 ]; then
-              exit 1
-            fi
+            if [ "$attempt" -eq 3 ]; then exit 1; fi
             sleep $((attempt * 15))
           done
           cd ..
-          cp android/app/build/outputs/apk/release/app-release.apk "FS-File-Manager-${{ steps.version.outputs.tag }}-release.apk"
+          cp android/app/build/outputs/apk/debug/app-debug.apk "FS-File-Manager-${{ steps.version.outputs.tag }}-ads.apk"
+          if [ "$HAS_KEYSTORE" = "true" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/app/release.keystore
+            cd android
+            for attempt in 1 2 3; do
+              echo "Gradle assembleRelease (ads) attempt $attempt/3..."
+              if ./gradlew assembleRelease --no-daemon \
+                -Pandroid.injected.signing.store.file=release.keystore \
+                -Pandroid.injected.signing.store.password="$KEYSTORE_PASSWORD" \
+                -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
+                -Pandroid.injected.signing.key.password="$KEY_PASSWORD"; then
+                break
+              fi
+              if [ "$attempt" -eq 3 ]; then exit 1; fi
+              sleep $((attempt * 15))
+            done
+            cd ..
+            cp android/app/build/outputs/apk/release/app-release.apk "FS-File-Manager-${{ steps.version.outputs.tag }}-ads-release.apk"
+          fi
 
-      - name: Upload APK as Workflow Artifact
+      - name: Build Web + Android (No Ads)
+        env:
+          VITE_ENABLE_ADS: 'false'
+          ENABLE_ADS: 'false'
+          HAS_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          npm run build
+          ENABLE_ADS=false node scripts/configure-android.mjs
+          npx cap sync android
+          chmod +x android/gradlew
+          rm -rf android/app/build/outputs/apk
+          cd android
+          for attempt in 1 2 3; do
+            echo "Gradle assembleDebug (no-ads) attempt $attempt/3..."
+            if ./gradlew assembleDebug --no-daemon; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            sleep $((attempt * 15))
+          done
+          cd ..
+          cp android/app/build/outputs/apk/debug/app-debug.apk "FS-File-Manager-${{ steps.version.outputs.tag }}-noads.apk"
+          if [ "$HAS_KEYSTORE" = "true" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/app/release.keystore
+            cd android
+            for attempt in 1 2 3; do
+              echo "Gradle assembleRelease (no-ads) attempt $attempt/3..."
+              if ./gradlew assembleRelease --no-daemon \
+                -Pandroid.injected.signing.store.file=release.keystore \
+                -Pandroid.injected.signing.store.password="$KEYSTORE_PASSWORD" \
+                -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
+                -Pandroid.injected.signing.key.password="$KEY_PASSWORD"; then
+                break
+              fi
+              if [ "$attempt" -eq 3 ]; then exit 1; fi
+              sleep $((attempt * 15))
+            done
+            cd ..
+            cp android/app/build/outputs/apk/release/app-release.apk "FS-File-Manager-${{ steps.version.outputs.tag }}-noads-release.apk"
+          fi
+
+      - name: Upload APKs as Workflow Artifact
         uses: actions/upload-artifact@v7
         with:
           name: FS-File-Manager-${{ steps.version.outputs.tag }}
-          path: FS-File-Manager-${{ steps.version.outputs.tag }}*.apk
+          path: FS-File-Manager-${{ steps.version.outputs.tag }}-*.apk
           retention-days: 90
 
-      - name: Create GitHub Release with APK
+      - name: Create GitHub Release with APKs
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           name: FS File Manager ${{ steps.version.outputs.tag }}
           body: |
-            Automated Android APK build for **FS File Manager** (`com.fuminostudio.filemanager`).
+            Automated Android APK builds for **FS File Manager** (`com.fuminostudio.filemanager`).
             - Version: `${{ steps.version.outputs.tag }}`
             - Build Code: `${{ steps.version.outputs.version_code }}`
-            - Install: Download the `.apk` file below on your Android device and open it to update in place.
-            - Note: The debug keystore is cached between builds so updates install over the previous version without uninstalling. For permanent signing across cache resets, add `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` repository secrets and install the `-release.apk`.
-          files: FS-File-Manager-${{ steps.version.outputs.tag }}*.apk
+            - **With Ads**: `FS-File-Manager-${{ steps.version.outputs.tag }}-ads.apk` (AdMob enabled: App Open, Banner, Interstitial on emulator close, Native Advanced at Home bottom)
+            - **Without Ads**: `FS-File-Manager-${{ steps.version.outputs.tag }}-noads.apk` (100% ad-free, AdMob SDK stripped)
+            - Note: The debug keystore is cached between builds so updates install over the previous version without uninstalling. When repository signing secrets are configured, signed `-release.apk` builds for both variants are also attached.
+          files: FS-File-Manager-${{ steps.version.outputs.tag }}-*.apk
           draft: false
           prerelease: false

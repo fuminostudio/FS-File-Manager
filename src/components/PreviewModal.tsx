@@ -61,6 +61,14 @@ import { GlbViewer } from './readers/GlbViewer';
 import { ComicReader } from './readers/ComicReader';
 import { VideoPlayer } from './VideoPlayer';
 import { MusicPlayer } from './MusicPlayer';
+import {
+  buildHtmlWithStorageShim,
+  HtmlStorageSnapshot,
+  loadHtmlStorageSnapshot,
+  loadInitialHtmlLocalSync,
+  persistHtmlIdb,
+  persistHtmlLocal,
+} from '../utils/htmlStorageShim';
 
 interface PreviewModalProps {
   node: FileNode | null;
@@ -107,6 +115,11 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
   const [svgBlobUrl, setSvgBlobUrl] = useState<string | null>(null);
 
   const htmlIframeRef = useRef<HTMLIFrameElement>(null);
+  const htmlDirtySinceLoadRef = useRef(false);
+  const htmlReadyCountRef = useRef(0);
+  const latestHtmlSnapshotRef = useRef<HtmlStorageSnapshot>({ local: {}, idb: {} });
+  const [htmlSnapshot, setHtmlSnapshot] = useState<HtmlStorageSnapshot>({ local: {}, idb: {} });
+  const [htmlSnapshotReady, setHtmlSnapshotReady] = useState(false);
   const pinchRef = useRef<{ dist: number; startZoom: number } | null>(null);
   const dragRef = useRef<{ x: number; y: number; startPanX: number; startPanY: number } | null>(null);
   const swipeRef = useRef<{ x: number; y: number; locked: 'x' | 'y' | null } | null>(null);
@@ -278,8 +291,37 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
     };
   }, [isSvg, textDraft]);
 
-  // Safe per-file localStorage bridge for sandboxed HTML preview (keeps allow-same-origin disabled)
-  const htmlStoreKey = node ? `fsfm_html_store:${node.id}` : '';
+  // Safe per-file persistent storage bridge for sandboxed HTML preview (keeps allow-same-origin disabled)
+  const htmlStoreKey = node ? node.id : '';
+  useEffect(() => {
+    if (!isHtml || !node || !htmlStoreKey) {
+      setHtmlSnapshotReady(false);
+      return;
+    }
+    let cancelled = false;
+    htmlDirtySinceLoadRef.current = false;
+    htmlReadyCountRef.current = 0;
+    const syncLocal = loadInitialHtmlLocalSync(htmlStoreKey);
+    const initialSync: HtmlStorageSnapshot = { local: syncLocal, idb: {} };
+    latestHtmlSnapshotRef.current = initialSync;
+    setHtmlSnapshot(initialSync);
+    setHtmlSnapshotReady(false);
+    loadHtmlStorageSnapshot(htmlStoreKey)
+      .then((snap) => {
+        if (cancelled) return;
+        latestHtmlSnapshotRef.current = snap;
+        setHtmlSnapshot(snap);
+        setHtmlSnapshotReady(true);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setHtmlSnapshotReady(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isHtml, node?.id, htmlStoreKey, htmlReloadKey]);
+
   useEffect(() => {
     if (!isHtml || !node || !htmlStoreKey) return;
     const onMessage = (e: MessageEvent) => {
@@ -287,14 +329,33 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
       if (!iframeWin || e.source !== iframeWin) return;
       const msg = e.data;
       if (!msg || typeof msg !== 'object' || msg.__fsfmStore !== true) return;
-      if (msg.action === 'save' && msg.data && typeof msg.data === 'object') {
-        try {
-          const serialized = JSON.stringify(msg.data);
-          if (serialized.length <= 2 * 1024 * 1024) {
-            localStorage.setItem(htmlStoreKey, serialized);
-          }
-        } catch {
-          // quota exceeded - ignore
+      if ((msg.action === 'saveLocal' || msg.action === 'save') && msg.data && typeof msg.data === 'object') {
+        const cleanLocal: Record<string, string> = {};
+        for (const k of Object.keys(msg.data)) {
+          cleanLocal[k] = String(msg.data[k]);
+        }
+        latestHtmlSnapshotRef.current = {
+          ...latestHtmlSnapshotRef.current,
+          local: cleanLocal,
+        };
+        htmlDirtySinceLoadRef.current = true;
+        persistHtmlLocal(htmlStoreKey, cleanLocal);
+      } else if (msg.action === 'saveIdb' && msg.data && typeof msg.data === 'object') {
+        latestHtmlSnapshotRef.current = {
+          ...latestHtmlSnapshotRef.current,
+          idb: msg.data,
+        };
+        htmlDirtySinceLoadRef.current = true;
+        persistHtmlIdb(htmlStoreKey, msg.data);
+      } else if (msg.action === 'ready') {
+        htmlReadyCountRef.current += 1;
+        // If the HTML game triggered a self-reload/form submit after saving,
+        // Chromium reloads the original srcDoc string — re-hydrate with fresh saved state.
+        if (htmlReadyCountRef.current > 1 && htmlDirtySinceLoadRef.current) {
+          htmlDirtySinceLoadRef.current = false;
+          htmlReadyCountRef.current = 0;
+          setHtmlSnapshot({ ...latestHtmlSnapshotRef.current });
+          setHtmlReloadKey((k) => k + 1);
         }
       }
     };
@@ -303,23 +364,9 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
   }, [isHtml, node?.id, htmlStoreKey]);
 
   const htmlPreviewSrcDoc = useMemo(() => {
-    if (!isHtml || !node) return '';
-    let initialData = '{}';
-    try {
-      const raw = localStorage.getItem(`fsfm_html_store:${node.id}`);
-      if (raw) {
-        JSON.parse(raw);
-        initialData = raw.replace(/</g, '\\u003c');
-      }
-    } catch {
-      initialData = '{}';
-    }
-    const shim = `<script>(function(){try{var d=${initialData};var s={getItem:function(k){return Object.prototype.hasOwnProperty.call(d,k)?String(d[k]):null;},setItem:function(k,v){d[String(k)]=String(v);try{parent.postMessage({__fsfmStore:true,action:'save',data:d},'*');}catch(_){}},removeItem:function(k){delete d[String(k)];try{parent.postMessage({__fsfmStore:true,action:'save',data:d},'*');}catch(_){}},clear:function(){d={};try{parent.postMessage({__fsfmStore:true,action:'save',data:d},'*');}catch(_){}},key:function(i){var ks=Object.keys(d);return i>=0&&i<ks.length?ks[i]:null;},get length(){return Object.keys(d).length;}};Object.defineProperty(window,'localStorage',{value:s,configurable:true});}catch(_){}})();</script>`;
-    if (/<head[\s>]/i.test(textDraft)) {
-      return textDraft.replace(/<head([^>]*)>/i, `<head$1>${shim}`);
-    }
-    return `${shim}${textDraft}`;
-  }, [isHtml, node?.id, textDraft, htmlReloadKey]);
+    if (!isHtml || !node || !htmlSnapshotReady) return '';
+    return buildHtmlWithStorageShim(textDraft, htmlSnapshot);
+  }, [isHtml, node?.id, textDraft, htmlSnapshot, htmlSnapshotReady, htmlReloadKey]);
 
   const exitHtmlFullscreen = () => {
     setHtmlFullscreen(false);
@@ -1053,7 +1100,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
                   : 'w-full h-full min-h-[460px] flex flex-col bg-white dark:bg-[#0E1117]'
               }
             >
-              {textLoading ? (
+              {textLoading || !htmlSnapshotReady ? (
                 <div className="flex-1 flex items-center justify-center text-sm text-slate-500 dark:text-slate-400">
                   Loading HTML file…
                 </div>

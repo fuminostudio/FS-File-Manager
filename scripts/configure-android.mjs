@@ -8,8 +8,16 @@ const APP_NAME = 'FS File Manager';
 const APP_ID = 'com.fuminostudio.filemanager';
 const VERSION_NAME = String(versionData.version || '0.10.0').replace(/^v/, '');
 const VERSION_CODE = Number(versionData.buildNumber) || 1000;
+const ENABLE_ADS = process.env.ENABLE_ADS === 'true';
 
-// 1. Patch android/app/build.gradle (applicationId, versionName, versionCode)
+const ADMOB_APP_ID = 'ca-app-pub-5153449828839989~9821148999';
+const ADMOB_BANNER_ID = 'ca-app-pub-5153449828839989/5540315177';
+const ADMOB_INTERSTITIAL_ID = 'ca-app-pub-5153449828839989/5313084465';
+const ADMOB_NATIVE_ID = 'ca-app-pub-5153449828839989/5690332299';
+const ADMOB_APP_OPEN_ID = 'ca-app-pub-5153449828839989/3064168952';
+const ADMOB_DEP_LINE = `    implementation 'com.google.android.gms:play-services-ads:23.6.0'`;
+
+// 1. Patch android/app/build.gradle (applicationId, versionName, versionCode, optional AdMob)
 const appGradlePath = path.join(root, 'android', 'app', 'build.gradle');
 if (fs.existsSync(appGradlePath)) {
   let gradle = fs.readFileSync(appGradlePath, 'utf8');
@@ -17,8 +25,13 @@ if (fs.existsSync(appGradlePath)) {
   gradle = gradle.replace(/namespace\s+["'][^"']+["']/, `namespace "${APP_ID}"`);
   gradle = gradle.replace(/versionCode\s+\d+/, `versionCode ${VERSION_CODE}`);
   gradle = gradle.replace(/versionName\s+["'][^"']+["']/, `versionName "${VERSION_NAME}"`);
+  // Always strip previous play-services-ads line first for clean switching between ads/noads builds
+  gradle = gradle.replace(/\n?\s*implementation\s+['"]com\.google\.android\.gms:play-services-ads:[^'"]+['"]\s*/g, '\n');
+  if (ENABLE_ADS) {
+    gradle = gradle.replace(/dependencies\s*\{/, `dependencies {\n${ADMOB_DEP_LINE}`);
+  }
   fs.writeFileSync(appGradlePath, gradle, 'utf8');
-  console.log(`Updated build.gradle -> ${APP_ID} v${VERSION_NAME} (${VERSION_CODE})`);
+  console.log(`Updated build.gradle -> ${APP_ID} v${VERSION_NAME} (${VERSION_CODE}) [ads=${ENABLE_ADS}]`);
 } else {
   console.warn('android/app/build.gradle not found yet.');
 }
@@ -120,8 +133,32 @@ if (fs.existsSync(manifestPath)) {
     manifest = manifest.replace(/<\/application>/, `${providerXml}\n    </application>`);
   }
 
+  // Always clean prior AdMob metadata/permission before applying current ENABLE_ADS state
+  manifest = manifest.replace(/\s*<meta-data\s+android:name="com\.google\.android\.gms\.ads\.APPLICATION_ID"[^>]*\/>\s*/g, '\n        ');
+  manifest = manifest.replace(/\s*<uses-permission\s+android:name="com\.google\.android\.gms\.permission\.AD_ID"[^>]*\/>\s*/g, '\n    ');
+
+  if (ENABLE_ADS) {
+    const adPerms = [
+      `<uses-permission android:name="android.permission.INTERNET" />`,
+      `<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />`,
+      `<uses-permission android:name="com.google.android.gms.permission.AD_ID" />`,
+    ];
+    const missingAdPerms = adPerms.filter((line) => {
+      const m = line.match(/android:name="([^"]+)"/);
+      return m ? !manifest.includes(m[1]) : false;
+    });
+    if (missingAdPerms.length > 0) {
+      manifest = manifest.replace(
+        /<application/,
+        `${missingAdPerms.map((l) => `    ${l}`).join('\n')}\n    <application`
+      );
+    }
+    const adMeta = `\n        <meta-data\n            android:name="com.google.android.gms.ads.APPLICATION_ID"\n            android:value="${ADMOB_APP_ID}" />`;
+    manifest = manifest.replace(/<\/application>/, `${adMeta}\n    </application>`);
+  }
+
   fs.writeFileSync(manifestPath, manifest, 'utf8');
-  console.log('Updated AndroidManifest.xml with storage permissions, APK install, loopback config, and FileProvider');
+  console.log(`Updated AndroidManifest.xml with storage permissions, APK install, loopback config, FileProvider [ads=${ENABLE_ADS}]`);
 }
 
 // 3b. Write res/xml/file_paths.xml and res/xml/network_security_config.xml
@@ -322,7 +359,7 @@ public class MainActivity extends BridgeActivity {
     private static final int REQ_STORAGE_PERMISSIONS = 1001;
     private static final long RECYCLE_RETENTION_MS = 30L * 24L * 60L * 60L * 1000L;
     private OnBackPressedCallback backCallback;
-    private FSLocalMediaServer mediaServer;
+    private FSLocalMediaServer mediaServer;${ENABLE_ADS ? '\n    private FSAdsController adsController;' : ''}
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -345,7 +382,7 @@ public class MainActivity extends BridgeActivity {
         if (this.bridge != null && this.bridge.getWebView() != null) {
             WebView webView = this.bridge.getWebView();
             webView.getSettings().setMediaPlaybackRequiresUserGesture(false);
-            webView.addJavascriptInterface(new FSNativeBridge(), "FSNativeBridge");
+            webView.addJavascriptInterface(new FSNativeBridge(), "FSNativeBridge");${ENABLE_ADS ? '\n            adsController = new FSAdsController(this, webView);\n            webView.addJavascriptInterface(adsController, "FSAdsBridge");' : ''}
         }
 
         backCallback = new OnBackPressedCallback(true) {
@@ -375,7 +412,12 @@ public class MainActivity extends BridgeActivity {
     }
 
     @Override
-    public void onDestroy() {
+    public void onResume() {
+        super.onResume();${ENABLE_ADS ? '\n        if (adsController != null) {\n            adsController.onResume();\n        }' : ''}
+    }
+
+    @Override
+    public void onDestroy() {${ENABLE_ADS ? '\n        if (adsController != null) {\n            adsController.destroy();\n            adsController = null;\n        }' : ''}
         if (mediaServer != null) {
             mediaServer.stop();
             mediaServer = null;
@@ -2287,7 +2329,482 @@ public class MainActivity extends BridgeActivity {
 }
 `;
   fs.writeFileSync(mainActivityPath, mainActivityJava, 'utf8');
-  console.log(`Updated MainActivity.java with FSNativeBridge at ${mainActivityPath}`);
+  console.log(`Updated MainActivity.java with FSNativeBridge at ${mainActivityPath} [ads=${ENABLE_ADS}]`);
+
+  const adsControllerPath = path.join(pkgDir, 'FSAdsController.java');
+  if (ENABLE_ADS) {
+    const adsControllerJava = `package ${APP_ID};
+
+import android.app.Activity;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.text.TextUtils;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.webkit.JavascriptInterface;
+import android.webkit.WebView;
+import android.widget.Button;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+import androidx.annotation.NonNull;
+import com.google.android.gms.ads.AdError;
+import com.google.android.gms.ads.AdListener;
+import com.google.android.gms.ads.AdLoader;
+import com.google.android.gms.ads.AdRequest;
+import com.google.android.gms.ads.AdSize;
+import com.google.android.gms.ads.AdView;
+import com.google.android.gms.ads.FullScreenContentCallback;
+import com.google.android.gms.ads.LoadAdError;
+import com.google.android.gms.ads.MobileAds;
+import com.google.android.gms.ads.appopen.AppOpenAd;
+import com.google.android.gms.ads.interstitial.InterstitialAd;
+import com.google.android.gms.ads.interstitial.InterstitialAdLoadCallback;
+import com.google.android.gms.ads.nativead.NativeAd;
+import com.google.android.gms.ads.nativead.NativeAdOptions;
+import com.google.android.gms.ads.nativead.NativeAdView;
+
+public class FSAdsController {
+    private static final String BANNER_UNIT_ID = "${ADMOB_BANNER_ID}";
+    private static final String INTERSTITIAL_UNIT_ID = "${ADMOB_INTERSTITIAL_ID}";
+    private static final String NATIVE_UNIT_ID = "${ADMOB_NATIVE_ID}";
+    private static final String APP_OPEN_UNIT_ID = "${ADMOB_APP_OPEN_ID}";
+    private static final int NATIVE_AD_HEIGHT_DP = 112;
+
+    private final Activity activity;
+    private final WebView webView;
+    private boolean initialized = false;
+    private boolean isShowingAppOpen = false;
+    private boolean coldOpenAttempted = false;
+    private long appOpenLoadedAt = 0L;
+
+    private AppOpenAd appOpenAd;
+    private InterstitialAd interstitialAd;
+    private boolean loadingInterstitial = false;
+
+    private AdView bannerView;
+    private FrameLayout bannerContainer;
+
+    private NativeAd nativeAd;
+    private NativeAdView nativeAdView;
+    private boolean nativeLoaded = false;
+
+    public FSAdsController(Activity activity, WebView webView) {
+        this.activity = activity;
+        this.webView = webView;
+    }
+
+    private int dpToPx(float dp) {
+        return Math.round(TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP, dp, activity.getResources().getDisplayMetrics()
+        ));
+    }
+
+    private void notifyJsNativeState() {
+        final boolean loaded = nativeLoaded;
+        final int height = loaded ? NATIVE_AD_HEIGHT_DP : 0;
+        activity.runOnUiThread(() -> {
+            if (webView != null) {
+                webView.evaluateJavascript(
+                    "window.__fsOnNativeAdState && window.__fsOnNativeAdState(" + loaded + "," + height + ");",
+                    null
+                );
+            }
+        });
+    }
+
+    @JavascriptInterface
+    public boolean isAdsEnabled() {
+        return true;
+    }
+
+    @JavascriptInterface
+    public void initialize() {
+        activity.runOnUiThread(() -> {
+            if (initialized) {
+                notifyJsNativeState();
+                return;
+            }
+            initialized = true;
+            try {
+                MobileAds.initialize(activity, status -> {
+                    loadAppOpenAd();
+                    loadInterstitialInternal();
+                    loadNativeAdInternal();
+                });
+            } catch (Exception ignored) {}
+        });
+    }
+
+    public void onResume() {
+        if (bannerView != null) bannerView.resume();
+    }
+
+    @JavascriptInterface
+    public void preloadInterstitial() {
+        activity.runOnUiThread(this::loadInterstitialInternal);
+    }
+
+    private void loadInterstitialInternal() {
+        if (loadingInterstitial || interstitialAd != null) return;
+        loadingInterstitial = true;
+        try {
+            InterstitialAd.load(
+                activity,
+                INTERSTITIAL_UNIT_ID,
+                new AdRequest.Builder().build(),
+                new InterstitialAdLoadCallback() {
+                    @Override
+                    public void onAdLoaded(@NonNull InterstitialAd ad) {
+                        interstitialAd = ad;
+                        loadingInterstitial = false;
+                        ad.setFullScreenContentCallback(new FullScreenContentCallback() {
+                            @Override
+                            public void onAdDismissedFullScreenContent() {
+                                interstitialAd = null;
+                                loadInterstitialInternal();
+                            }
+                            @Override
+                            public void onAdFailedToShowFullScreenContent(@NonNull AdError adError) {
+                                interstitialAd = null;
+                                loadInterstitialInternal();
+                            }
+                        });
+                    }
+                    @Override
+                    public void onAdFailedToLoad(@NonNull LoadAdError loadAdError) {
+                        interstitialAd = null;
+                        loadingInterstitial = false;
+                    }
+                }
+            );
+        } catch (Exception ignored) {
+            loadingInterstitial = false;
+        }
+    }
+
+    @JavascriptInterface
+    public boolean showInterstitial() {
+        final boolean canShow = interstitialAd != null;
+        activity.runOnUiThread(() -> {
+            if (interstitialAd != null) {
+                try {
+                    interstitialAd.show(activity);
+                } catch (Exception ignored) {
+                    interstitialAd = null;
+                    loadInterstitialInternal();
+                }
+            } else {
+                loadInterstitialInternal();
+            }
+        });
+        return canShow;
+    }
+
+    private void loadAppOpenAd() {
+        try {
+            AppOpenAd.load(
+                activity,
+                APP_OPEN_UNIT_ID,
+                new AdRequest.Builder().build(),
+                new AppOpenAd.AppOpenAdLoadCallback() {
+                    @Override
+                    public void onAdLoaded(@NonNull AppOpenAd ad) {
+                        appOpenAd = ad;
+                        appOpenLoadedAt = System.currentTimeMillis();
+                        if (!coldOpenAttempted) {
+                            coldOpenAttempted = true;
+                            showAppOpenInternal();
+                        }
+                    }
+                    @Override
+                    public void onAdFailedToLoad(@NonNull LoadAdError loadAdError) {
+                        appOpenAd = null;
+                    }
+                }
+            );
+        } catch (Exception ignored) {}
+    }
+
+    private void showAppOpenInternal() {
+        if (isShowingAppOpen || appOpenAd == null) return;
+        long ageMs = System.currentTimeMillis() - appOpenLoadedAt;
+        if (ageMs > 4L * 60L * 60L * 1000L) {
+            appOpenAd = null;
+            loadAppOpenAd();
+            return;
+        }
+        isShowingAppOpen = true;
+        appOpenAd.setFullScreenContentCallback(new FullScreenContentCallback() {
+            @Override
+            public void onAdDismissedFullScreenContent() {
+                appOpenAd = null;
+                isShowingAppOpen = false;
+                loadAppOpenAd();
+            }
+            @Override
+            public void onAdFailedToShowFullScreenContent(@NonNull AdError adError) {
+                appOpenAd = null;
+                isShowingAppOpen = false;
+                loadAppOpenAd();
+            }
+        });
+        try {
+            appOpenAd.show(activity);
+        } catch (Exception ignored) {
+            isShowingAppOpen = false;
+        }
+    }
+
+    @JavascriptInterface
+    public boolean showAppOpen() {
+        final boolean ready = appOpenAd != null && !isShowingAppOpen;
+        activity.runOnUiThread(this::showAppOpenInternal);
+        return ready;
+    }
+
+    @JavascriptInterface
+    public void showBanner(final boolean visible) {
+        activity.runOnUiThread(() -> {
+            ViewGroup root = activity.findViewById(android.R.id.content);
+            if (root == null) return;
+            if (!visible) {
+                if (bannerContainer != null) bannerContainer.setVisibility(View.GONE);
+                return;
+            }
+            if (bannerView == null) {
+                bannerContainer = new FrameLayout(activity);
+                FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL
+                );
+                bannerView = new AdView(activity);
+                bannerView.setAdUnitId(BANNER_UNIT_ID);
+                bannerView.setAdSize(AdSize.BANNER);
+                bannerContainer.addView(bannerView, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.CENTER
+                ));
+                root.addView(bannerContainer, lp);
+                bannerView.loadAd(new AdRequest.Builder().build());
+            }
+            bannerContainer.setVisibility(View.VISIBLE);
+        });
+    }
+
+    private void loadNativeAdInternal() {
+        try {
+            AdLoader loader = new AdLoader.Builder(activity, NATIVE_UNIT_ID)
+                .forNativeAd(ad -> {
+                    if (nativeAd != null) nativeAd.destroy();
+                    nativeAd = ad;
+                    nativeLoaded = true;
+                    activity.runOnUiThread(() -> {
+                        buildNativeAdView(ad);
+                        notifyJsNativeState();
+                    });
+                })
+                .withAdListener(new AdListener() {
+                    @Override
+                    public void onAdFailedToLoad(@NonNull LoadAdError loadAdError) {
+                        nativeLoaded = false;
+                        notifyJsNativeState();
+                    }
+                })
+                .withNativeAdOptions(new NativeAdOptions.Builder().build())
+                .build();
+            loader.loadAd(new AdRequest.Builder().build());
+        } catch (Exception ignored) {
+            nativeLoaded = false;
+            notifyJsNativeState();
+        }
+    }
+
+    private void buildNativeAdView(NativeAd ad) {
+        ViewGroup root = activity.findViewById(android.R.id.content);
+        if (root == null) return;
+        if (nativeAdView != null) {
+            root.removeView(nativeAdView);
+            nativeAdView = null;
+        }
+
+        NativeAdView adView = new NativeAdView(activity);
+        GradientDrawable cardBg = new GradientDrawable();
+        cardBg.setColor(Color.parseColor("#F8FAFC"));
+        cardBg.setCornerRadius(dpToPx(14));
+        cardBg.setStroke(dpToPx(1), Color.parseColor("#E2E8F0"));
+        adView.setBackground(cardBg);
+
+        LinearLayout row = new LinearLayout(activity);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        int pad = dpToPx(10);
+        row.setPadding(pad, pad, pad, pad);
+
+        ImageView iconView = new ImageView(activity);
+        int iconSize = dpToPx(44);
+        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(iconSize, iconSize);
+        iconLp.rightMargin = dpToPx(10);
+        iconView.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        if (ad.getIcon() != null && ad.getIcon().getDrawable() != null) {
+            iconView.setImageDrawable(ad.getIcon().getDrawable());
+            iconView.setVisibility(View.VISIBLE);
+        } else {
+            iconView.setVisibility(View.GONE);
+        }
+        row.addView(iconView, iconLp);
+        adView.setIconView(iconView);
+
+        LinearLayout textCol = new LinearLayout(activity);
+        textCol.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams colLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+
+        LinearLayout titleRow = new LinearLayout(activity);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView badge = new TextView(activity);
+        badge.setText("AD");
+        badge.setTextColor(Color.WHITE);
+        badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9);
+        badge.setTypeface(null, Typeface.BOLD);
+        GradientDrawable badgeBg = new GradientDrawable();
+        badgeBg.setColor(Color.parseColor("#1D6FD8"));
+        badgeBg.setCornerRadius(dpToPx(4));
+        badge.setBackground(badgeBg);
+        badge.setPadding(dpToPx(4), dpToPx(1), dpToPx(4), dpToPx(1));
+        LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        badgeLp.rightMargin = dpToPx(6);
+        titleRow.addView(badge, badgeLp);
+
+        TextView headline = new TextView(activity);
+        headline.setText(ad.getHeadline() == null ? "" : ad.getHeadline());
+        headline.setTextColor(Color.parseColor("#0F172A"));
+        headline.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        headline.setTypeface(null, Typeface.BOLD);
+        headline.setSingleLine(true);
+        headline.setEllipsize(TextUtils.TruncateAt.END);
+        titleRow.addView(headline, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ));
+        adView.setHeadlineView(headline);
+
+        textCol.addView(titleRow);
+
+        TextView body = new TextView(activity);
+        body.setText(ad.getBody() == null ? "" : ad.getBody());
+        body.setTextColor(Color.parseColor("#475569"));
+        body.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        body.setMaxLines(2);
+        body.setEllipsize(TextUtils.TruncateAt.END);
+        textCol.addView(body);
+        adView.setBodyView(body);
+
+        row.addView(textCol, colLp);
+
+        Button cta = new Button(activity);
+        cta.setText(ad.getCallToAction() == null ? "Open" : ad.getCallToAction());
+        cta.setAllCaps(false);
+        cta.setTextColor(Color.WHITE);
+        cta.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        cta.setTypeface(null, Typeface.BOLD);
+        GradientDrawable ctaBg = new GradientDrawable();
+        ctaBg.setColor(Color.parseColor("#1D6FD8"));
+        ctaBg.setCornerRadius(dpToPx(8));
+        cta.setBackground(ctaBg);
+        cta.setPadding(dpToPx(12), dpToPx(6), dpToPx(12), dpToPx(6));
+        cta.setMinHeight(0);
+        cta.setMinimumHeight(0);
+        cta.setMinWidth(0);
+        cta.setMinimumWidth(0);
+        LinearLayout.LayoutParams ctaLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        ctaLp.leftMargin = dpToPx(8);
+        row.addView(cta, ctaLp);
+        adView.setCallToActionView(cta);
+
+        adView.addView(row, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        ));
+        adView.setNativeAd(ad);
+        adView.setVisibility(View.GONE);
+
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dpToPx(NATIVE_AD_HEIGHT_DP)
+        );
+        root.addView(adView, lp);
+        nativeAdView = adView;
+    }
+
+    @JavascriptInterface
+    public boolean getNativeHomeAdLoaded() {
+        return nativeLoaded;
+    }
+
+    @JavascriptInterface
+    public int getNativeHomeAdHeightDp() {
+        return nativeLoaded ? NATIVE_AD_HEIGHT_DP : 0;
+    }
+
+    @JavascriptInterface
+    public void setNativeHomeAdRect(final int topDp, final int leftDp, final int widthDp, final int heightDp, final boolean visible) {
+        activity.runOnUiThread(() -> {
+            if (nativeAdView == null) return;
+            if (!visible || !nativeLoaded || widthDp <= 0 || heightDp <= 0) {
+                nativeAdView.setVisibility(View.GONE);
+                return;
+            }
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) nativeAdView.getLayoutParams();
+            lp.width = dpToPx(widthDp);
+            lp.height = dpToPx(heightDp);
+            lp.leftMargin = dpToPx(leftDp);
+            lp.topMargin = dpToPx(topDp);
+            lp.gravity = Gravity.TOP | Gravity.START;
+            nativeAdView.setLayoutParams(lp);
+            nativeAdView.setVisibility(View.VISIBLE);
+        });
+    }
+
+    @JavascriptInterface
+    public void hideNativeHomeAd() {
+        activity.runOnUiThread(() -> {
+            if (nativeAdView != null) {
+                nativeAdView.setVisibility(View.GONE);
+            }
+        });
+    }
+
+    public void destroy() {
+        if (nativeAd != null) {
+            nativeAd.destroy();
+            nativeAd = null;
+        }
+        if (bannerView != null) {
+            bannerView.destroy();
+            bannerView = null;
+        }
+        nativeAdView = null;
+        bannerContainer = null;
+        interstitialAd = null;
+        appOpenAd = null;
+    }
+}
+`;
+    fs.writeFileSync(adsControllerPath, adsControllerJava, 'utf8');
+    console.log(`Generated FSAdsController.java with AdMob unit IDs at ${adsControllerPath}`);
+  } else if (fs.existsSync(adsControllerPath)) {
+    fs.unlinkSync(adsControllerPath);
+    console.log('Removed FSAdsController.java for ad-free build');
+  }
 }
 
 

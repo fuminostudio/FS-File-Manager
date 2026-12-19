@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AppWindow,
   Archive,
@@ -21,6 +21,14 @@ import {
 import { FileCategory, NavSection, StorageVolumeInfo } from '../types/fs';
 import { formatBytes } from '../utils/format';
 import { ToolId } from './ToolsHub';
+import {
+  ADS_ENABLED,
+  hideNativeHomeAd,
+  isNativeAdsAvailable,
+  NativeHomeAdState,
+  setNativeHomeAdRect,
+  subscribeNativeHomeAdState,
+} from '../utils/ads';
 
 interface HomeDashboardProps {
   volumes: StorageVolumeInfo[];
@@ -42,6 +50,7 @@ interface HomeDashboardProps {
   onNavigateSection: (section: NavSection) => void;
   onOpenTool: (tool: ToolId) => void;
   onOpenAnalyzer: (initialTab?: 'all' | 'large' | 'duplicates' | 'categories') => void;
+  adVisible?: boolean;
 }
 
 interface HomeTile {
@@ -62,7 +71,53 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   onNavigateSection,
   onOpenTool,
   onOpenAnalyzer,
+  adVisible = true,
 }) => {
+  const adSlotRef = useRef<HTMLDivElement>(null);
+  const [nativeAdState, setNativeAdState] = useState<NativeHomeAdState>({
+    loaded: false,
+    heightDp: 0,
+  });
+
+  const adsActive = ADS_ENABLED && isNativeAdsAvailable();
+
+  useEffect(() => {
+    if (!adsActive) return;
+    return subscribeNativeHomeAdState(setNativeAdState);
+  }, [adsActive]);
+
+  useEffect(() => {
+    if (!adsActive) return;
+    const syncRect = () => {
+      const el = adSlotRef.current;
+      if (!el || !adVisible || !nativeAdState.loaded || nativeAdState.heightDp <= 0) {
+        hideNativeHomeAd();
+        return;
+      }
+      const rect = el.getBoundingClientRect();
+      const visibleInViewport =
+        rect.width > 0 &&
+        rect.bottom > 0 &&
+        rect.top < window.innerHeight;
+      if (!visibleInViewport) {
+        hideNativeHomeAd();
+        return;
+      }
+      setNativeHomeAdRect(rect.top, rect.left, rect.width, nativeAdState.heightDp, true);
+    };
+
+    syncRect();
+    const raf = requestAnimationFrame(syncRect);
+    const scroller = adSlotRef.current?.closest('.overflow-y-auto') || null;
+    window.addEventListener('resize', syncRect);
+    scroller?.addEventListener('scroll', syncRect, { passive: true });
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener('resize', syncRect);
+      scroller?.removeEventListener('scroll', syncRect);
+      hideNativeHomeAd();
+    };
+  }, [adsActive, adVisible, nativeAdState.loaded, nativeAdState.heightDp]);
   // Exact 4x4 minimalist order requested:
   // Row 1: Apps, Images, Audio, Video
   // Row 2: Downloads, Documents, Archive, Recent
@@ -217,15 +272,16 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
 
   return (
     <div className="min-h-full flex flex-col pt-3 gap-5 bg-[#1D6FD8] dark:bg-[#132238]">
-      {/* Compact Vertical SD-Card Storage Strip (all indicators scaled proportionally inside SVG viewBox) */}
-      <section
-        aria-label="Storage volumes"
-        className={`w-full mx-auto px-4 sm:px-5 pt-1 grid gap-3.5 sm:gap-5 ${
-          volumes.length === 1
-            ? 'max-w-[230px] grid-cols-1'
-            : 'max-w-[430px] sm:max-w-[460px] grid-cols-2'
-        }`}
-      >
+      {/* Compact Vertical SD-Card Storage Strip aligned to the right */}
+      <div className="w-full px-4 sm:px-5 pt-1 flex justify-end">
+        <section
+          aria-label="Storage volumes"
+          className={`w-full grid gap-3.5 sm:gap-5 ${
+            volumes.length === 1
+              ? 'max-w-[215px] sm:max-w-[230px] grid-cols-1'
+              : 'max-w-[430px] sm:max-w-[460px] grid-cols-2'
+          }`}
+        >
         {volumes.map((vol) => {
           const stats = volumeStats[vol.id];
           const usedPct = Math.min(100, Math.max(0, (stats.usedBytes / vol.capacityBytes) * 100));
@@ -327,7 +383,8 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
             </button>
           );
         })}
-      </section>
+        </section>
+      </div>
 
       {/* Full-width edge-to-edge 4x4 Grid container (rounded top, no bottom line) */}
       <section
@@ -389,6 +446,19 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
             <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
           </button>
         </div>
+
+        {/* Native Advanced AdMob anchor (renders native Android NativeAdView only on -ads builds) */}
+        {adsActive && (
+          <div
+            ref={adSlotRef}
+            data-no-tab-swipe
+            className="max-w-[920px] mx-auto mt-4 w-full transition-all"
+            style={{
+              height: nativeAdState.loaded ? `${nativeAdState.heightDp}px` : '0px',
+            }}
+            aria-label={nativeAdState.loaded ? 'Sponsored content' : undefined}
+          />
+        )}
       </section>
     </div>
   );

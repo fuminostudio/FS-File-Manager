@@ -38,6 +38,14 @@ import {
 } from '../utils/nativeFs';
 import { FileIcon } from './FileIcon';
 import { ApkPromptTarget } from './ApkInstallModal';
+import {
+  buildHtmlWithStorageShim,
+  HtmlStorageSnapshot,
+  loadHtmlStorageSnapshot,
+  loadInitialHtmlLocalSync,
+  persistHtmlIdb,
+  persistHtmlLocal,
+} from '../utils/htmlStorageShim';
 
 interface ZipEntryNormalized {
   /** Normalized forward-slash path, no leading slash, no trailing slash for files, trailing slash for dirs */
@@ -109,6 +117,82 @@ export const ZipBrowserModal: React.FC<ZipBrowserModalProps> = ({
 
   const webZipRef = useRef<JSZip | null>(null);
   const objectUrlRef = useRef<string | null>(null);
+  const htmlIframeRef = useRef<HTMLIFrameElement>(null);
+  const htmlDirtyRef = useRef(false);
+  const htmlReadyCountRef = useRef(0);
+  const latestHtmlSnapshotRef = useRef<HtmlStorageSnapshot>({ local: {}, idb: {} });
+  const [htmlSnapshot, setHtmlSnapshot] = useState<HtmlStorageSnapshot>({ local: {}, idb: {} });
+  const [htmlSnapshotReady, setHtmlSnapshotReady] = useState(false);
+  const [htmlReloadKey, setHtmlReloadKey] = useState(0);
+
+  const htmlStoreKey = node && preview?.kind === 'html' ? `zip:${node.id}:${preview.fullPath}` : '';
+
+  useEffect(() => {
+    if (!htmlStoreKey) {
+      setHtmlSnapshotReady(false);
+      return;
+    }
+    let cancelled = false;
+    htmlDirtyRef.current = false;
+    htmlReadyCountRef.current = 0;
+    const syncLocal = loadInitialHtmlLocalSync(htmlStoreKey);
+    const seed: HtmlStorageSnapshot = { local: syncLocal, idb: {} };
+    latestHtmlSnapshotRef.current = seed;
+    setHtmlSnapshot(seed);
+    setHtmlSnapshotReady(false);
+    loadHtmlStorageSnapshot(htmlStoreKey)
+      .then((snap) => {
+        if (cancelled) return;
+        latestHtmlSnapshotRef.current = snap;
+        setHtmlSnapshot(snap);
+        setHtmlSnapshotReady(true);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setHtmlSnapshotReady(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [htmlStoreKey, htmlReloadKey]);
+
+  useEffect(() => {
+    if (!htmlStoreKey) return;
+    const onMessage = (e: MessageEvent) => {
+      const iframeWin = htmlIframeRef.current?.contentWindow;
+      if (!iframeWin || e.source !== iframeWin) return;
+      const msg = e.data;
+      if (!msg || typeof msg !== 'object' || msg.__fsfmStore !== true) return;
+      if ((msg.action === 'saveLocal' || msg.action === 'save') && msg.data && typeof msg.data === 'object') {
+        const cleanLocal: Record<string, string> = {};
+        for (const k of Object.keys(msg.data)) {
+          cleanLocal[k] = String(msg.data[k]);
+        }
+        latestHtmlSnapshotRef.current = { ...latestHtmlSnapshotRef.current, local: cleanLocal };
+        htmlDirtyRef.current = true;
+        persistHtmlLocal(htmlStoreKey, cleanLocal);
+      } else if (msg.action === 'saveIdb' && msg.data && typeof msg.data === 'object') {
+        latestHtmlSnapshotRef.current = { ...latestHtmlSnapshotRef.current, idb: msg.data };
+        htmlDirtyRef.current = true;
+        persistHtmlIdb(htmlStoreKey, msg.data);
+      } else if (msg.action === 'ready') {
+        htmlReadyCountRef.current += 1;
+        if (htmlReadyCountRef.current > 1 && htmlDirtyRef.current) {
+          htmlDirtyRef.current = false;
+          htmlReadyCountRef.current = 0;
+          setHtmlSnapshot({ ...latestHtmlSnapshotRef.current });
+          setHtmlReloadKey((k) => k + 1);
+        }
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [htmlStoreKey]);
+
+  const htmlPreviewSrcDoc = useMemo(() => {
+    if (!preview || preview.kind !== 'html' || !htmlSnapshotReady) return '';
+    return buildHtmlWithStorageShim(preview.text || '', htmlSnapshot);
+  }, [preview, htmlSnapshot, htmlSnapshotReady, htmlReloadKey]);
 
   const cleanupObjectUrl = () => {
     if (objectUrlRef.current) {
@@ -761,12 +845,20 @@ export const ZipBrowserModal: React.FC<ZipBrowserModalProps> = ({
                     : 'w-full h-full min-h-[460px] flex flex-col bg-white'
                 }
               >
-                <iframe
-                  title={preview.name}
-                  sandbox="allow-scripts allow-forms allow-modals allow-downloads allow-pointer-lock"
-                  srcDoc={preview.text || ''}
-                  className="w-full h-full flex-1 border-0 bg-white"
-                />
+                {!htmlSnapshotReady ? (
+                  <div className="flex-1 flex items-center justify-center text-sm text-slate-500">
+                    Loading preview…
+                  </div>
+                ) : (
+                  <iframe
+                    ref={htmlIframeRef}
+                    key={`${htmlStoreKey}-${htmlReloadKey}`}
+                    title={preview.name}
+                    sandbox="allow-scripts allow-forms allow-modals allow-downloads allow-pointer-lock"
+                    srcDoc={htmlPreviewSrcDoc}
+                    className="w-full h-full flex-1 border-0 bg-white"
+                  />
+                )}
                 {htmlFullscreen && (
                   <button
                     type="button"
