@@ -10,6 +10,7 @@ import {
   FolderOpen,
   Image as ImageIcon,
   Info,
+  KeyRound,
   Package,
   Save,
   ShieldCheck,
@@ -18,8 +19,9 @@ import {
 import { FileNode, StorageVolumeInfo } from '../types/fs';
 import { buildNodePath, detectCategory, formatBytes, getExtension } from '../utils/format';
 import { InAppFilePickerModal, resolveNodeToFile } from './InAppFilePickerModal';
+import { KeystoreTool } from './KeystoreTool';
 
-export type ToolId = 'image' | 'audio' | 'hash' | 'duplicates' | 'text' | 'html2apk';
+export type ToolId = 'image' | 'audio' | 'hash' | 'duplicates' | 'text' | 'html2apk' | 'keystore';
 
 export interface DroppedToolFile {
   file: File;
@@ -89,6 +91,13 @@ const TOOL_TABS: Array<{
     Icon: Package,
     colorCls: 'text-emerald-600 dark:text-emerald-400',
   },
+  {
+    id: 'keystore',
+    label: 'Keystore',
+    desc: 'Signing key & Base64',
+    Icon: KeyRound,
+    colorCls: 'text-amber-500',
+  },
 ];
 
 /** Encode AudioBuffer to uncompressed 16-bit PCM WAV Blob */
@@ -151,6 +160,7 @@ function bufToHex(buf: ArrayBuffer): string {
 
 function detectToolForFile(file: File): ToolId {
   const ext = getExtension(file.name);
+  if (['keystore', 'jks', 'p12', 'pfx'].includes(ext)) return 'keystore';
   if (ext === 'html' || ext === 'htm' || ext === 'xhtml') return 'html2apk';
   const cat = detectCategory(file.name, file.type);
   if (cat === 'images') return 'image';
@@ -234,7 +244,7 @@ export const ToolsHub: React.FC<ToolsHubProps> = ({
   return (
     <div className="max-w-[1040px] mx-auto px-3 sm:px-5 py-4 space-y-4">
       {/* Tool Selector Strip (each tool card also accepts dropped files) */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2">
         {TOOL_TABS.map((t) => {
           const active = activeTool === t.id;
           const isOver = dragOverTool === t.id;
@@ -328,6 +338,14 @@ export const ToolsHub: React.FC<ToolsHubProps> = ({
           onNotify={onNotify}
           pickerBaseProps={pickerBaseProps}
           incomingFile={incomingByTool?.toolId === 'html2apk' ? incomingByTool : null}
+        />
+      )}
+      {activeTool === 'keystore' && (
+        <KeystoreTool
+          onSave={onSaveConvertedFile}
+          onNotify={onNotify}
+          pickerBaseProps={pickerBaseProps}
+          incomingFile={incomingByTool?.toolId === 'keystore' ? incomingByTool : null}
         />
       )}
     </div>

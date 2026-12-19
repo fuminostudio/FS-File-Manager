@@ -47,6 +47,7 @@ import {
   isKnownZipExtension,
 } from '../utils/format';
 import { FileIcon } from './FileIcon';
+import { PullToRefresh } from './PullToRefresh';
 
 export interface PaneContext {
   mode: 'folder' | 'category' | 'favorites' | 'recent' | 'trash' | 'downloads';
@@ -108,6 +109,7 @@ interface ExplorerPaneProps {
   compact?: boolean;
   onClosePane?: () => void;
   onSectionJump?: (section: NavSection) => void;
+  onRefresh?: () => void | Promise<void>;
 }
 
 interface MenuPos {
@@ -167,6 +169,7 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
   onSearchChange,
   compact = false,
   onClosePane,
+  onRefresh,
 }) => {
   const [editingPath, setEditingPath] = useState(false);
   const [pathDraft, setPathDraft] = useState('');
@@ -920,7 +923,11 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
       )}
 
       {/* Main Directory List / Grid */}
-      <div
+      <PullToRefresh
+        onRefresh={() => onRefresh?.()}
+        disabled={!onRefresh || Boolean(touchDragGhost)}
+        className="flex-1 min-h-0 flex flex-col"
+        scrollClassName="flex-1 overflow-y-auto explorer-scroll relative"
         onScroll={(e) => {
           if (remainingCount <= 0) return;
           const el = e.currentTarget;
@@ -928,7 +935,6 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
             setVisibleLimit((prev) => prev + 80);
           }
         }}
-        className="flex-1 overflow-y-auto explorer-scroll relative"
       >
         {items.length === 0 ? (
           <div className="h-full min-h-[280px] flex flex-col items-center justify-center px-6 py-12 text-center">
@@ -1226,18 +1232,18 @@ export const ExplorerPane: React.FC<ExplorerPaneProps> = ({
             </div>
           </div>
         )}
-        {touchDragGhost && (
-          <div
-            style={{
-              left: touchDragGhost.x,
-              top: touchDragGhost.y - 44,
-            }}
-            className="fixed z-[90] drag-pop-active pointer-events-none px-3.5 py-1.5 rounded-full bg-[#1D6FD8] text-white text-[12.5px] font-semibold shadow-xl max-w-[220px] truncate"
-          >
-            Moving {touchDragGhost.label}
-          </div>
-        )}
-      </div>
+      </PullToRefresh>
+      {touchDragGhost && (
+        <div
+          style={{
+            left: touchDragGhost.x,
+            top: touchDragGhost.y - 44,
+          }}
+          className="fixed z-[90] drag-pop-active pointer-events-none px-3.5 py-1.5 rounded-full bg-[#1D6FD8] text-white text-[12.5px] font-semibold shadow-xl max-w-[220px] truncate"
+        >
+          Moving {touchDragGhost.label}
+        </div>
+      )}
 
       {/* Context Menu */}
       {contextMenu && (

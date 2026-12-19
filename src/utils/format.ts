@@ -19,7 +19,7 @@ export function getExtension(name: string): string {
 export const KNOWN_ZIP_EXTENSIONS = new Set([
   'zip', 'zipx', 'jar', 'war', 'ear', 'aar', 'whl',
   'mcpack', 'mcaddon', 'mcworld', 'mctemplate',
-  'cbz', 'epub', 'kmz', 'crx', 'xpi', 'ipa', 'pk3', 'pk4',
+  'cbz', 'fps', 'epub', 'kmz', 'crx', 'xpi', 'ipa', 'pk3', 'pk4',
   'xapk', 'apkm', 'apks', 'theme', 'sketch', 'fig',
   'docx', 'xlsx', 'pptx', 'odt', 'ods', 'odp',
 ]);
@@ -67,6 +67,9 @@ export function detectCategory(name: string, mimeType = ''): FileCategory {
   }
   if (ext === 'apk' || mime === 'application/vnd.android.package-archive') {
     return 'apks';
+  }
+  if (ext === 'fps' || mime === 'application/vnd.foliopress.book+zip') {
+    return 'documents';
   }
   if (
     ['zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz'].includes(ext) ||
@@ -208,6 +211,11 @@ export function isCbzFile(node: FileNode): boolean {
   return ext === 'cbz' || node.mimeType === 'application/vnd.comicbook+zip' || node.mimeType === 'application/x-cbz';
 }
 
+export function isFpsFile(node: FileNode): boolean {
+  const ext = getExtension(node.name);
+  return ext === 'fps' || node.mimeType?.toLowerCase() === 'application/vnd.foliopress.book+zip';
+}
+
 export function isSvgFile(node: FileNode): boolean {
   const ext = getExtension(node.name);
   return ext === 'svg' || node.mimeType === 'image/svg+xml';
@@ -296,6 +304,7 @@ export function inferMimeType(name: string): string {
     gltf: 'model/gltf+json',
     cbz: 'application/vnd.comicbook+zip',
     cbr: 'application/vnd.comicbook-rar',
+    fps: 'application/vnd.foliopress.book+zip',
     nes: 'application/x-nes-rom',
     sfc: 'application/x-snes-rom',
     smc: 'application/x-snes-rom',

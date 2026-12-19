@@ -266,6 +266,7 @@ type EsIconKind =
   | 'ebook'
   | 'model3d'
   | 'comic'
+  | 'fps'
   | 'rom'
   | 'generic';
 
@@ -287,6 +288,7 @@ const ES_ICON_THEME: Record<EsIconKind, { body: string; fold: string; badge: str
   ebook: { body: '#0891B2', fold: '#A5F3FC', badge: '#0E7490', label: 'BOOK' },
   model3d: { body: '#06B6D4', fold: '#A5F3FC', badge: '#0E7490', label: '3D' },
   comic: { body: '#EC4899', fold: '#FBCFE8', badge: '#BE185D', label: 'CBZ' },
+  fps: { body: '#4F46E5', fold: '#C7D2FE', badge: '#312E81', label: 'FPS' },
   rom: { body: '#7C3AED', fold: '#DDD6FE', badge: '#5B21B6', label: 'ROM' },
   generic: { body: '#64748B', fold: '#CBD5E1', badge: '#475569' },
 };
@@ -302,7 +304,7 @@ const EsFileGlyph: React.FC<{
   const labelText =
     kind === 'word' || kind === 'excel' || kind === 'ppt' || kind === 'font'
       ? theme.label
-      : kind === 'pdf' || kind === 'html' || kind === 'db' || kind === 'ebook' || kind === 'model3d' || kind === 'comic' || kind === 'rom'
+      : kind === 'pdf' || kind === 'html' || kind === 'db' || kind === 'ebook' || kind === 'model3d' || kind === 'comic' || kind === 'fps' || kind === 'rom'
         ? (kind === 'rom' && shortExt ? shortExt : kind === 'model3d' && shortExt ? shortExt : theme.label)
         : kind === 'generic' && shortExt
           ? shortExt
@@ -440,7 +442,7 @@ const EsFileGlyph: React.FC<{
         </text>
       )}
 
-      {(kind === 'pdf' || kind === 'html' || kind === 'db' || kind === 'ebook' || kind === 'model3d' || kind === 'comic' || kind === 'rom') && (
+      {(kind === 'pdf' || kind === 'html' || kind === 'db' || kind === 'ebook' || kind === 'model3d' || kind === 'comic' || kind === 'fps' || kind === 'rom') && (
         <>
           <rect x="11" y="21" width="19" height="9.5" rx="2.5" fill={theme.badge} />
           <text
@@ -491,6 +493,7 @@ const SIZE_CLASSES = {
 
 function resolveEsIconKind(category: string, ext: string): EsIconKind {
   if (['glb', 'gltf'].includes(ext)) return 'model3d';
+  if (ext === 'fps') return 'fps';
   if (['cbz', 'cbr'].includes(ext)) return 'comic';
   if (['nes', 'unf', 'fds', 'sfc', 'smc', 'gb', 'gbc', 'gba', 'md', 'gen', 'n64', 'z64', 'v64', 'a26', 'nds', 'psp'].includes(ext)) return 'rom';
   if (category === 'images') return 'image';

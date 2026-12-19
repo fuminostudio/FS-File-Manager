@@ -69,6 +69,7 @@ import {
   getExtension,
   inferMimeType,
   isAutoBrowsableZipExtension,
+  isFpsFile,
   isPdfFile,
   resolveUniqueName,
   triggerDownload,
@@ -90,6 +91,7 @@ import { ZipBrowserModal } from './components/ZipBrowserModal';
 import { FolderAnalyzerModal } from './components/FolderAnalyzerModal';
 import { ApkInstallModal, ApkPromptTarget } from './components/ApkInstallModal';
 import { ClipboardDrawer } from './components/ClipboardDrawer';
+import { PullToRefresh } from './components/PullToRefresh';
 import {
   ConfirmModal,
   CreateModal,
@@ -321,6 +323,7 @@ export default function App() {
   const tabAutoScrollVelRef = useRef(0);
   const zipBackRef = useRef<(() => boolean) | null>(null);
   const previewBackRef = useRef<(() => boolean) | null>(null);
+  const appsRefreshRef = useRef<(() => Promise<void>) | null>(null);
   const [dragHoverTabKey, setDragHoverTabKey] = useState<string | null>(null);
   const dragHoverTabKeyRef = useRef<string | null>(null);
   const draggingIdsRef = useRef<string[] | null>(null);
@@ -2548,6 +2551,14 @@ export default function App() {
       setApkPrompt({ node });
       return;
     }
+    // Route FolioPressStudio (.fps) books directly to the dedicated reader BEFORE generic ZIP handling
+    if (isFpsFile(node)) {
+      setPreviewState({
+        nodeId: node.id,
+        galleryIds: visibleFiles.map((f) => f.id),
+      });
+      return;
+    }
     // Dedicated rich readers for Office/PDF stay in PreviewModal
     const isRichDoc = ['pdf', 'docx', 'xlsx', 'xls', 'ods', 'pptx'].includes(ext);
     if (
@@ -2565,6 +2576,100 @@ export default function App() {
       galleryIds: visibleFiles.map((f) => f.id),
     });
   };
+
+  // Refresh native storage volumes (free/used space, SD card mount state) and reload active folder(s)
+  const refreshNativeRoots = useCallback(() => {
+    if (!isNativeFsAvailable()) return;
+    const roots = getNativeStorageRoots();
+    if (roots.length === 0) return;
+    setNativeVolumes(roots);
+    setNodes((prev) => {
+      const byId = new Map<string, FileNode>();
+      for (const n of prev) byId.set(n.id, n);
+      for (const r of roots) {
+        const existing = byId.get(r.rootId);
+        byId.set(
+          r.rootId,
+          existing
+            ? { ...existing, name: r.label, nativePath: r.rootPath, volumeId: r.id }
+            : {
+                id: r.rootId,
+                name: r.label,
+                kind: 'folder',
+                parentId: null,
+                volumeId: r.id,
+                size: 0,
+                mimeType: 'inode/directory',
+                createdAt: Date.now(),
+                modifiedAt: Date.now(),
+                nativePath: r.rootPath,
+              }
+        );
+      }
+      return Array.from(byId.values());
+    });
+    for (const r of roots) {
+      loadNativeFolder(r.rootPath, r.id);
+    }
+  }, [loadNativeFolder]);
+
+  const handleRefreshPane = useCallback(
+    (pane: 'primary' | 'secondary' = 'primary') => {
+      if (!isNativeMode) return;
+      refreshNativeRoots();
+      if (pane === 'secondary') {
+        const secNode = nodesById[secondaryFolderId];
+        if (secNode?.nativePath) {
+          loadNativeFolder(secNode.nativePath, secNode.volumeId, true);
+        }
+        return;
+      }
+      const ctx = getSectionContext(activeSection, primaryFolderId, nodesById, nativeInternalRootPath);
+      if (ctx.mode === 'trash') {
+        loadNativeRecycleBinItems();
+        return;
+      }
+      if (ctx.mode === 'downloads' && nativeInternalRootPath) {
+        const dlPath = `${nativeInternalRootPath}/Download`;
+        loadNativeFolder(dlPath, 'internal', true);
+        return;
+      }
+      if (ctx.mode === 'folder' && ctx.folderId) {
+        const curNode = nodesById[ctx.folderId];
+        if (curNode?.nativePath) {
+          loadNativeFolder(curNode.nativePath, curNode.volumeId, true);
+        }
+        return;
+      }
+      loadNativeRecycleBinItems();
+    },
+    [
+      isNativeMode,
+      refreshNativeRoots,
+      nodesById,
+      secondaryFolderId,
+      activeSection,
+      primaryFolderId,
+      nativeInternalRootPath,
+      loadNativeFolder,
+      loadNativeRecycleBinItems,
+    ]
+  );
+
+  const handleRefreshHome = useCallback(() => {
+    if (!isNativeMode) return;
+    refreshNativeRoots();
+    loadNativeRecycleBinItems();
+  }, [isNativeMode, refreshNativeRoots, loadNativeRecycleBinItems]);
+
+  const handleRefreshApps = useCallback(async () => {
+    if (isNativeMode) {
+      refreshNativeRoots();
+    }
+    if (appsRefreshRef.current) {
+      await appsRefreshRef.current();
+    }
+  }, [isNativeMode, refreshNativeRoots]);
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -3242,7 +3347,10 @@ export default function App() {
             }}
           >
           {activeSection === 'home' ? (
-            <div className="flex-1 overflow-y-auto no-scrollbar">
+            <PullToRefresh
+              onRefresh={handleRefreshHome}
+              scrollClassName="flex-1 overflow-y-auto no-scrollbar"
+            >
               <HomeDashboard
                 volumes={activeVolumes}
                 volumeStats={volumeStats}
@@ -3275,9 +3383,12 @@ export default function App() {
                   setFolderAnalyzerOpen(true);
                 }}
               />
-            </div>
+            </PullToRefresh>
           ) : activeSection === 'analyzer' ? (
-            <div className="flex-1 overflow-y-auto explorer-scroll">
+            <PullToRefresh
+              onRefresh={handleRefreshHome}
+              scrollClassName="flex-1 overflow-y-auto explorer-scroll"
+            >
               <StorageAnalyzer
                 nodes={nodes}
                 nodesById={nodesById}
@@ -3287,17 +3398,21 @@ export default function App() {
                 onOpenFolder={(fid) => navigateToFolder(fid, 'primary')}
                 onTrashNodes={handleTrashNodes}
               />
-            </div>
+            </PullToRefresh>
           ) : activeSection === 'apps' ? (
-            <div className="flex-1 overflow-y-auto explorer-scroll">
+            <PullToRefresh
+              onRefresh={handleRefreshApps}
+              scrollClassName="flex-1 overflow-y-auto explorer-scroll"
+            >
               <AppsViewer
                 apkNodes={apkNodes}
                 onPreviewNode={(file) =>
                   setPreviewState({ nodeId: file.id, galleryIds: apkNodes.map((a) => a.id) })
                 }
                 onNotify={showToast}
+                refreshRef={appsRefreshRef}
               />
-            </div>
+            </PullToRefresh>
           ) : activeSection === 'tools' ? (
             <div className="flex-1 overflow-y-auto explorer-scroll">
               <ToolsHub
@@ -3405,6 +3520,7 @@ export default function App() {
                 searchQuery={searchQuery}
                 onSearchChange={setSearchQuery}
                 compact={settings.dualPane}
+                onRefresh={() => handleRefreshPane('primary')}
               />
 
               {settings.dualPane && (
@@ -3488,6 +3604,7 @@ export default function App() {
                   searchQuery=""
                   compact
                   onClosePane={() => setSettings((prev) => ({ ...prev, dualPane: false }))}
+                  onRefresh={() => handleRefreshPane('secondary')}
                 />
               )}
             </div>
@@ -3679,6 +3796,10 @@ export default function App() {
         }
         onSaveText={handleSaveText}
         onExtractZip={handleExtractZip}
+        onOpenAsZip={(n) => {
+          setPreviewState(null);
+          setZipBrowserNode(n);
+        }}
         onOpenProperties={(n) => setPropertiesNodeId(n.id)}
         onNotify={showToast}
         backRef={previewBackRef}

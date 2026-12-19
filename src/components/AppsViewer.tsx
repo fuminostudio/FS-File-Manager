@@ -31,6 +31,7 @@ interface AppsViewerProps {
   apkNodes: FileNode[];
   onPreviewNode: (node: FileNode) => void;
   onNotify: (msg: string) => void;
+  refreshRef?: React.MutableRefObject<(() => Promise<void>) | null>;
 }
 
 type AppTab = 'user' | 'system' | 'apks' | 'all';
@@ -83,6 +84,7 @@ export const AppsViewer: React.FC<AppsViewerProps> = ({
   apkNodes,
   onPreviewNode,
   onNotify,
+  refreshRef,
 }) => {
   const isNative = isNativeAndroidEnv() && typeof window.FSNativeBridge?.listInstalledApps === 'function';
   const [tab, setTab] = useState<AppTab>(isNative ? 'user' : 'apks');
@@ -95,23 +97,34 @@ export const AppsViewer: React.FC<AppsViewerProps> = ({
   const [selectedApp, setSelectedApp] = useState<InstalledAppInfo | null>(null);
 
   const loadApps = useCallback(() => {
-    if (!isNative) return;
+    if (!isNative) return Promise.resolve();
     setLoading(true);
     setError(null);
-    window.setTimeout(() => {
-      const res = listNativeInstalledApps();
-      if (res.ok) {
-        setApps(res.apps);
-      } else {
-        setError(res.error || 'Could not load installed apps');
-      }
-      setLoading(false);
-    }, 30);
+    return new Promise<void>((resolve) => {
+      window.setTimeout(() => {
+        const res = listNativeInstalledApps();
+        if (res.ok) {
+          setApps(res.apps);
+        } else {
+          setError(res.error || 'Could not load installed apps');
+        }
+        setLoading(false);
+        resolve();
+      }, 30);
+    });
   }, [isNative]);
 
   useEffect(() => {
     loadApps();
   }, [loadApps]);
+
+  useEffect(() => {
+    if (!refreshRef) return;
+    refreshRef.current = loadApps;
+    return () => {
+      refreshRef.current = null;
+    };
+  }, [refreshRef, loadApps]);
 
   const counts = useMemo(() => {
     let user = 0;

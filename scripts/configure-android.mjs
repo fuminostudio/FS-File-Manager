@@ -1006,7 +1006,7 @@ public class MainActivity extends BridgeActivity {
 
     private static final Set<String> KNOWN_ZIP_EXTS = new HashSet<>(Arrays.asList(
         "zip","zipx","apk","xapk","apkm","jar","war","ear","aar","ipa","crx","xpi",
-        "docx","xlsx","pptx","odt","ods","odp","epub","cbz","kmz","whl","egg","nupkg",
+        "docx","xlsx","pptx","odt","ods","odp","epub","cbz","fps","kmz","whl","egg","nupkg",
         "mcpack","mcaddon","mcworld","mctemplate","pk3","pk4","unitypackage","theme"
     ));
 

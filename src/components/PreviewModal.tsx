@@ -33,6 +33,7 @@ import {
   getExtension,
   isCbzFile,
   isDocxFile,
+  isFpsFile,
   isGlbFile,
   isPdfFile,
   isSpreadsheetFile,
@@ -59,6 +60,7 @@ import { DocxReader } from './readers/DocxReader';
 import { HexViewer } from './readers/HexViewer';
 import { GlbViewer } from './readers/GlbViewer';
 import { ComicReader } from './readers/ComicReader';
+import { FpsReader } from './readers/FpsReader';
 import { VideoPlayer } from './VideoPlayer';
 import { MusicPlayer } from './MusicPlayer';
 import {
@@ -77,6 +79,7 @@ interface PreviewModalProps {
   onSelectNode: (node: FileNode) => void;
   onSaveText: (nodeId: string, content: string) => void;
   onExtractZip: (node: FileNode) => void;
+  onOpenAsZip?: (node: FileNode) => void;
   onOpenProperties: (node: FileNode) => void;
   onNotify?: (msg: string) => void;
   backRef?: React.MutableRefObject<(() => boolean) | null>;
@@ -91,6 +94,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
   onSelectNode,
   onSaveText,
   onExtractZip,
+  onOpenAsZip,
   onOpenProperties,
   onNotify,
   backRef,
@@ -135,13 +139,14 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
   const isSheet = node ? isSpreadsheetFile(node) : false;
   const isGlb = node ? isGlbFile(node) : false;
   const isCbz = node ? isCbzFile(node) : false;
+  const isFps = node ? isFpsFile(node) : false;
   const isCsv = ext === 'csv' || ext === 'tsv';
   const isMd = ext === 'md' || ext === 'mdx' || ext === 'markdown';
   const isHtml = ext === 'html' || ext === 'htm' || ext === 'xhtml';
   const isSvg = node ? isSvgFile(node) : false;
   const isZip = rawExt === 'zip';
   const isApk = category === 'apks';
-  const editable = node ? isTextEditable(node) && !isPdf && !isDocx && !isGlb && !isCbz : false;
+  const editable = node ? isTextEditable(node) && !isPdf && !isDocx && !isGlb && !isCbz && !isFps : false;
   const isRasterImage = category === 'images' && !isSvg;
   const isVisualImage = isRasterImage || (isSvg && viewMode === 'preview');
 
@@ -190,8 +195,13 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
 
     // Load binary blob if available (native Android file, IndexedDB blob, or sample PDF)
     if (node.nativePath) {
-      if (isPdfFile(node) || isDocxFile(node) || isSpreadsheetFile(node) || isGlbFile(node) || isCbzFile(node) || category === 'apks' || (!isTextEditable(node) && !['images', 'audio', 'videos'].includes(category))) {
-        const res = readNativeFileBlob(node.nativePath, node.mimeType);
+      const nodeIsFps = isFpsFile(node);
+      if (isPdfFile(node) || isDocxFile(node) || isSpreadsheetFile(node) || isGlbFile(node) || isCbzFile(node) || nodeIsFps || category === 'apks' || (!isTextEditable(node) && !['images', 'audio', 'videos'].includes(category))) {
+        const res = readNativeFileBlob(
+          node.nativePath,
+          node.mimeType,
+          nodeIsFps ? 50 * 1024 * 1024 : undefined
+        );
         if (res.ok && res.blob) {
           setActiveBlob(res.blob);
         } else if (res.error) {
@@ -207,7 +217,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
     }
 
     // Load editable text / code content
-    if (isTextEditable(node) && !isPdfFile(node) && !isDocxFile(node)) {
+    if (isTextEditable(node) && !isPdfFile(node) && !isDocxFile(node) && !isFpsFile(node)) {
       if (node.nativePath) {
         setTextLoading(true);
         const res = readNativeTextFile(node.nativePath);
@@ -571,9 +581,48 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
     );
   }
 
+  // Dedicated full-screen FolioPressStudio (.fps) Book & Manga Reader
+  if (isFps) {
+    return activeBlob ? (
+      <FpsReader
+        blob={activeBlob}
+        filename={node.name}
+        onClose={onClose}
+        onOpenAsZip={onOpenAsZip ? () => onOpenAsZip(node) : undefined}
+        onExtractZip={() => onExtractZip(node)}
+      />
+    ) : (
+      <div
+        className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-[#1E1D1A] text-[#EBE6DC] gap-3"
+        role="dialog"
+        aria-modal="true"
+      >
+        <div className="text-sm">{nativeError || 'Opening FolioPressStudio book…'}</div>
+        <div className="flex items-center gap-2">
+          {onOpenAsZip && (
+            <button
+              type="button"
+              onClick={() => onOpenAsZip(node)}
+              className="px-4 py-2 rounded-lg bg-[#322F29] hover:bg-[#423E36] text-xs font-semibold text-[#EBE6DC]"
+            >
+              Inspect as ZIP
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-4 py-2 rounded-lg bg-[#322F29] hover:bg-[#423E36] text-xs font-semibold text-[#EBE6DC]"
+          >
+            Close
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   const apkIconUrl = isApk && node.nativePath ? getNativeApkIconUrl(node.nativePath) : null;
 
-  const canShowHexFallback = !isPdf && !isDocx && !isSheet && !editable && !isRasterImage && !isSvg && !isGlb && !isCbz && !isZip && !isApk && category !== 'audio' && category !== 'videos';
+  const canShowHexFallback = !isPdf && !isDocx && !isSheet && !editable && !isRasterImage && !isSvg && !isGlb && !isCbz && !isFps && !isZip && !isApk && category !== 'audio' && category !== 'videos';
 
   const handleSaveCurrent = () => {
     if (!textDirty) return;
